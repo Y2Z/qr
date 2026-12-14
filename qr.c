@@ -52,12 +52,14 @@ static void wipe(void *ptr, const size_t size)
     }
 }
 
-/* Placed in front of every allocation; the union keeps the data aligned */
+/* Placed in front of every allocation; the union keeps the data aligned
+   to at least 16 bytes even where long double is 8 bytes (e.g. arm64 macOS) */
 typedef union {
     size_t size;
     long double align_ld;
     long long align_ll;
     void *align_ptr;
+    unsigned char align_16[16];
 } WipeHeader;
 
 static void *wipe_malloc(const size_t size)
@@ -561,7 +563,7 @@ static void interleave(const unsigned char *data, const int version,
         }
         data += len;
     }
-    memset(ecc, 0, sizeof(ecc));
+    wipe(ecc, sizeof(ecc));
 }
 
 /* Symbol being drawn: modules, plus which ones belong to patterns */
@@ -1882,8 +1884,10 @@ bool bbqr_split(Animation *anim, const Format format, const DataType type,
         }
         frame = &anim->frames[anim->count - 1];
         if (!buffer_append(frame, text.data + offset, len)) {
+            wipe(header, sizeof(header));
             goto done;
         }
+        wipe(header, sizeof(header));
     }
     anim->mode = QR_MODE_AN;
     ok = true;
@@ -1940,6 +1944,7 @@ static void sha256_block(uint32_t h[8], const unsigned char *p)
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d;
     h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+    wipe(w, sizeof(w));
 }
 
 void sha256(unsigned char digest[32], const unsigned char *data,
@@ -1968,6 +1973,8 @@ void sha256(unsigned char digest[32], const unsigned char *data,
     for (i = 0; i < 32; i++) {
         digest[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
     }
+    wipe(h, sizeof(h));
+    wipe(tail, sizeof(tail));
 }
 
 /*****************************************************************************/
@@ -1997,6 +2004,7 @@ static void xoshiro_seed(Xoshiro256 *rng, const unsigned char *data,
             rng->s[i] = rng->s[i] << 8 | digest[i * 8 + n];
         }
     }
+    wipe(digest, sizeof(digest));
 }
 
 static uint64_t xoshiro_next(Xoshiro256 *rng)
@@ -2126,7 +2134,9 @@ static bool cbor_head(Buffer *out, const unsigned char major, const uint64_t n)
             head[1 + i] = (unsigned char)(n >> (8 * (len - 1 - i)));
         }
     }
-    return buffer_append(out, head, (size_t)len + 1);
+    const bool ok = buffer_append(out, head, (size_t)len + 1);
+    wipe(head, sizeof(head));
+    return ok;
 }
 
 /* Bytewords, minimal style: first and last letters, with a CRC-32 suffix */
@@ -2162,9 +2172,11 @@ static bool bytewords_append(Buffer *out, const unsigned char *data,
         const char pair[2] = { (char)(words[byte * 4] - 'a' + 'A'),
                                (char)(words[byte * 4 + 3] - 'a' + 'A') };
         if (!buffer_append(out, pair, 2)) {
+            wipe(checksum, sizeof(checksum));
             return false;
         }
     }
+    wipe(checksum, sizeof(checksum));
     return true;
 }
 
@@ -2209,6 +2221,8 @@ static size_t ur_choose_fragments(UREncoder *ur, const uint32_t seq_num,
         memmove(&chosen[i + 1], &chosen[i], pick * sizeof(size_t));
         chosen[i] = value;
     }
+    wipe(seed, sizeof(seed));
+    wipe(&rng, sizeof(rng));
     return degree;
 }
 
@@ -2252,6 +2266,7 @@ static bool ur_part(UREncoder *ur, const uint32_t seq_num, Buffer *out)
          bytewords_append(out, cbor.data, cbor.size);
 
 done:
+    wipe(seq, sizeof(seq));
     free(chosen);
     free(mixed);
     free(cbor.data);
@@ -2654,8 +2669,13 @@ static bool txqr_frame(TXQREncoder *tx, const size_t code, Buffer *out)
     header_len = snprintf(header, sizeof(header), "%lu/%lu/%lu|",
                           (unsigned long)code, (unsigned long)tx->chunk_len,
                           (unsigned long)tx->text.size);
-    return buffer_append(out, header, (size_t)header_len) &&
-           buffer_append(out, tx->mixed, len);
+    {
+        const bool ok = buffer_append(out, header, (size_t)header_len) &&
+                        buffer_append(out, tx->mixed, len);
+        wipe(&mt, sizeof(mt));
+        wipe(header, sizeof(header));
+        return ok;
+    }
 }
 
 static bool txqr_more(void *ctx, size_t index, Buffer *out)
@@ -2763,8 +2783,8 @@ fail:
 /* Platform specifics                                                        */
 /*****************************************************************************/
 
-/* MinGW's getopt() reorders arguments, unless told not to with a '+' */
-#ifdef _WIN32
+/* GNU and MinGW getopt() reorder arguments, unless told not to with a '+' */
+#if defined(_WIN32) || defined(__GLIBC__)
 #define GETOPT_PREFIX "+"
 #else
 #define GETOPT_PREFIX ""
@@ -2846,13 +2866,16 @@ static char **utf8_arguments(int *argc, char **crt_argv)
         WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, argv[i], size, NULL, NULL);
     }
 
+done:
     for (i = 0; i < crt_argc; i++) {
         wipe(crt_argv[i], strlen(crt_argv[i]));
     }
-    wipe(command_line, wcslen(command_line) * sizeof(WCHAR));
-    wipe(ansi_command_line, strlen(ansi_command_line));
-
-done:
+    if (command_line != NULL) {
+        wipe(command_line, wcslen(command_line) * sizeof(WCHAR));
+    }
+    if (ansi_command_line != NULL) {
+        wipe(ansi_command_line, strlen(ansi_command_line));
+    }
     if (wide != NULL) {
         for (i = 0; i < *argc; i++) {
             wipe(wide[i], wcslen(wide[i]) * sizeof(WCHAR));
@@ -3374,6 +3397,13 @@ exit:
     free(input_buf);
 #ifdef _WIN32
     free_arguments(argc, argv);
+#else
+    {
+        int i;
+        for (i = 1; i < argc; i++) {
+            wipe(argv[i], strlen(argv[i]));
+        }
+    }
 #endif
     scrub_stack();
     return ret;
