@@ -693,4 +693,14 @@ qr -p -l -b 4 -v 5 -e l 'Hello, World!' | scan 14 --raw
 echo "exit $?"
 EOF
 
+check 'handles -- end-of-options sentinel without crashing' 0 '1
+0
+1
+' <<'EOF'
+qr -- 2> /dev/null; echo $?
+test "$(printf 'hello' | qr -p --)" = "$(qr -p hello)" && echo $?
+qr -- -foo -h 2> /dev/null; echo $?
+test "$(qr -p -- -h)" = "$(printf '%s' '-h' | qr -p)"
+EOF
+
 finish

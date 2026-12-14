@@ -3004,10 +3004,21 @@ int main(int argc, char *argv[])
     bool type_set = false;
     bool fps_set = false;
     bool version_set = false;
+    bool end_of_options = false;
 
     /* Parse CLI arguments (options may come before or after STRING) */
     while (optind < argc) {
-        if ((c = getopt(argc, argv, GETOPT_PREFIX "m:v:e:lcb:ipua:t:f:n:rhV")) == -1) {
+        const int prev_optind = optind;
+
+        if (end_of_options ||
+            (c = getopt(argc, argv, GETOPT_PREFIX "m:v:e:lcb:ipua:t:f:n:rhV")) == -1) {
+            if (!end_of_options && optind > prev_optind &&
+                strcmp(argv[optind - 1], "--") == 0) {
+                end_of_options = true;
+            }
+            if (optind >= argc) {
+                break;
+            }
             if (str != NULL) {
                 print_error("too many arguments");
                 fprintf(stderr, EOL "%s" EOL, help_msg);
