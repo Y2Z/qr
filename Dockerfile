@@ -1,14 +1,15 @@
-FROM alpine:3.22
+FROM alpine:3.22 AS builder
 
-RUN apk update && \
-    apk add --no-cache \
+RUN apk add --no-cache \
         build-base \
-        zlib-dev
+        zlib-dev \
+        zlib-static
 
+WORKDIR /src
 COPY Makefile config.mk qr.c ./
 
-RUN make clean && \
-    make -j 16 && \
-    make install
+RUN make LDFLAGS="-static -s"
 
-CMD ["qr"]
+FROM scratch
+COPY --from=builder /src/qr /usr/local/bin/qr
+ENTRYPOINT ["/usr/local/bin/qr"]

@@ -1,0 +1,191 @@
+.TH QR 1 "2026-10-28" "qr" "User Commands"
+.SH NAME
+qr \- print static and animated QR codes in the terminal
+.SH SYNOPSIS
+.B qr
+.RI [ OPTIONS ]
+.I STRING
+.br
+.B qr
+.RI [ OPTIONS ]
+.B <
+.I FILE
+.SH DESCRIPTION
+.B qr
+encodes text or binary data into ISO/IEC 18004 QR codes and renders them
+directly in the terminal using Unicode block elements.
+Payloads larger than a single QR code can be split into animated multi-frame
+sequences (BBQr, UR, numbered parts, or TXQR) suitable for air-gapped phones
+and hardware wallets.
+.PP
+When no
+.I STRING
+argument is supplied and standard input is not a terminal, input is read from
+standard input.
+Use
+.B \-\-
+before a
+.I STRING
+that begins with a hyphen.
+.SH OPTIONS
+.TP
+.BI \-m " MODE"
+Encoding mode:
+.B n
+(numeric),
+.B a
+(alphanumeric),
+.B 8
+(8-bit / mixed default), or
+.B k
+(mixed with Shift JIS Kanji).
+Cannot be used with
+.BR \-a .
+.TP
+.BI \-v " VERSION"
+Minimum QR code version for static symbols, or exact version per frame for
+animated symbols
+.RB ( 1 \- 40 ;
+defaults to
+.B 10
+with
+.BR \-a ).
+.TP
+.BI \-e " LEVEL"
+Error correction level:
+.BR l / 1
+(~7%),
+.BR m / 2
+(~15%),
+.BR q / 3
+(~25%), or
+.BR h / 4
+(~30%).
+Default is
+.BR l .
+.TP
+.B \-l
+Large mode: use two characters per module horizontally and full blocks
+vertically.
+.TP
+.B \-c
+Compact mode: pack 2\(mu2 modules per character cell using quadrant block
+glyphs.
+.TP
+.BI \-b " WIDTH"
+Quiet-zone border width in modules
+.RB ( 1 \- 4 ;
+default is
+.BR 1 ).
+Use
+.B \-b 4
+for the full ISO/IEC 18004 four-module quiet zone if a scanner has difficulty
+locking on.
+.TP
+.B \-i
+Invert dark and light modules.
+.TP
+.B \-p
+Force plain (colorless) output without ANSI escape sequences.
+Also enabled automatically when stdout is not a terminal or
+.B NO_COLOR
+is set.
+.TP
+.B \-u
+Prepend a UTF-8 byte order mark (BOM) to the encoded payload if not already
+present.
+Cannot be used with
+.BR \-a .
+.TP
+.BI \-a " FORMAT"
+Animate data using one of:
+.BR bbqr ,
+.BR bbqr-hex ,
+.BR bbqr-base32 ,
+.BR bbqr-zlib ,
+.BR ur ,
+.BR numbered ,
+or
+.BR txqr .
+.TP
+.BI \-t " TYPE"
+Data type for
+.BR \-a :
+.BR auto ,
+.BR psbt ,
+.BR tx ,
+.BR json ,
+.BR cbor ,
+.BR text ,
+or
+.BR binary .
+Default is
+.BR auto .
+.TP
+.BI \-f " FPS"
+Animation frame rate for
+.B \-a
+.RB ( 1 \- 30 ;
+default is
+.BR 4 ).
+.TP
+.BI \-n " COUNT"
+Number of animation frames to emit before stopping (for
+.BR \-a ).
+.TP
+.B \-r
+Print raw frame payloads instead of rendered QR codes (for
+.BR \-a ).
+.TP
+.B \-h
+Print usage help and exit.
+.TP
+.B \-V
+Print version information and exit.
+.SH ENVIRONMENT
+.TP
+.B NO_COLOR
+When set to any non-empty value, disables ANSI color escape sequences
+(equivalent to
+.BR \-p ).
+.TP
+.B COLORTERM\fR, \fBTERM
+Used to select high-contrast truecolor (24-bit), xterm-256 (colors 16/231),
+or bright-white/black SGR sequences so terminal themes do not degrade scan
+contrast.
+.SH PRIVACY
+.B qr
+zeroes all heap allocations before freeing or resizing them, avoids stdio
+buffers, scrubs sensitive stack buffers, disables core dumps, denies debugger
+attachment where supported (Linux, macOS, FreeBSD), and locks small secret
+buffers in RAM on a best-effort basis.
+Pass sensitive inputs via standard input rather than command-line arguments so
+they do not appear in shell history or process listings.
+.SH EXIT STATUS
+.TP
+.B 0
+Success (including stopping an infinite terminal animation with Ctrl+C).
+.TP
+.B 1
+Invalid options, encoding failure, or I/O error.
+.TP
+.B 128+\fIN\fR
+Terminated by signal
+.I N
+during STDIN reading, finite
+.B \-n
+playback, or non-SIGINT termination signals.
+.SH EXAMPLES
+Render a static QR code:
+.IP
+qr "Hello, world!"
+.PP
+Animate a PSBT as BBQr at 6 FPS:
+.IP
+qr \-a bbqr \-f 6 < transaction.psbt
+.PP
+Emit raw UR frames for piping into a decoder:
+.IP
+qr \-a ur \-r \-n 20 < transaction.psbt
+.SH LICENSE
+Zero-Clause BSD (0BSD).
