@@ -712,4 +712,9 @@ echo $?
 printf '😀😀😀😀😀😀😀😀😀' | qr -a numbered -v 1 -e q -r | wc -l | tr -d ' '
 EOF
 
+check 'fast-fails on oversized single-QR input' 1 '' 'Error: input is too long for a QR code
+' <<'EOF'
+head -c 200000 /dev/zero | qr
+EOF
+
 finish

@@ -148,6 +148,7 @@ static const char *const glyphs[16] = {
 /*****************************************************************************/
 
 #define QRSPEC_VERSION_MAX 40
+#define QRSPEC_MAX_BYTES   7089  /* Max input bytes any QR code can hold */
 
 /* Ways of encoding data */
 typedef enum {
@@ -930,6 +931,13 @@ static QRcode *qr_encode(const unsigned char *data, const size_t size,
                 return NULL;
             }
         }
+    }
+
+    if (size > QRSPEC_MAX_BYTES) {
+        if (error != NULL) {
+            *error = reason;
+        }
+        return NULL;
     }
 
     for (v = version > 0 ? version : 1; v <= QRSPEC_VERSION_MAX; v++) {
@@ -1718,7 +1726,7 @@ size_t qr_capacity(const int version, const QRecLevel level,
                    const QRencodeMode mode)
 {
     Segment seg = { mode, 0, 0 };
-    size_t lo = 0, hi = 7089;  /* The most any QR code can hold */
+    size_t lo = 0, hi = QRSPEC_MAX_BYTES;
 
     while (lo < hi) {
         const size_t mid = (lo + hi + 1) / 2;
