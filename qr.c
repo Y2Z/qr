@@ -24,6 +24,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/types.h>
@@ -2927,14 +2928,53 @@ static void free_arguments(int argc, char **argv)
 }
 #endif
 
+/* Query STDOUT terminal dimensions; returns false if unavailable */
+static bool get_terminal_size(int *cols, int *rows)
+{
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        return false;
+    }
+    *cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    *rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+    return *cols > 0 && *rows > 0;
+#elif defined(TIOCGWINSZ)
+    struct winsize ws;
+
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 ||
+        ws.ws_col == 0 || ws.ws_row == 0) {
+        return false;
+    }
+    *cols = ws.ws_col;
+    *rows = ws.ws_row;
+    return true;
+#else
+    (void)cols;
+    (void)rows;
+    return false;
+#endif
+}
+
 /* Set when asked to stop (Ctrl+C), so that memory gets wiped on the way out */
 static volatile sig_atomic_t interrupted = 0;
+static volatile sig_atomic_t caught_signal = 0;
+static volatile sig_atomic_t resized = 0;
 
 static void on_signal(int signum)
 {
-    (void)signum;
+    caught_signal = signum;
     interrupted = 1;
 }
+
+#ifdef SIGWINCH
+static void on_resize(int signum)
+{
+    (void)signum;
+    resized = 1;
+}
+#endif
 
 static void catch_signals(void)
 {
@@ -2953,6 +2993,12 @@ static void catch_signals(void)
     for (i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
         sigaction(signals[i], &action, NULL);
     }
+#ifdef SIGWINCH
+    action.sa_handler = on_resize;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGWINCH, &action, NULL);
+    action.sa_flags = 0;
+#endif
     /* A closed pipe makes writing fail, instead of killing the process */
     action.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &action, NULL);
@@ -3030,12 +3076,15 @@ static void wait_ns(const long ns)
 /* Playback                                                                  */
 /*****************************************************************************/
 
-/* Render a frame into `out`; returns its number of text rows, or -1 */
+/* Render a frame into `out`; stores cell dimensions if requested, returns rows or -1 */
 int render_frame(Buffer *out, const Animation *anim, const Buffer *frame,
-                 const Options *options)
+                 const Options *options, int *out_cols)
 {
     QRcode *code = encode_as((const char *)frame->data, frame->size,
                              anim->version, options->ec_level, anim->mode);
+    const int module_w = options->large ? (options->compact ? 2 : 4)
+                                        : (options->compact ? 1 : 2);
+    const int module_h = options->large ? 2 : 1;
     int rows;
 
     if (code == NULL || (anim->version != 0 &&
@@ -3044,11 +3093,11 @@ int render_frame(Buffer *out, const Animation *anim, const Buffer *frame,
         qrcode_free(code);
         return -1;
     }
+    if (out_cols != NULL) {
+        *out_cols = ((code->width + options->border * 2) * module_w + 1) / 2;
+    }
     rows = render_qr(out, code, options->border, options->invert,
-                     !options->plain,
-                     options->large ? (options->compact ? 2 : 4)
-                                    : (options->compact ? 1 : 2),
-                     options->large ? 2 : 1);
+                     !options->plain, module_w, module_h);
     qrcode_free(code);
     if (rows < 0) {
         print_error("out of memory");
@@ -3083,17 +3132,20 @@ int play(const Animation *anim, const Options *options, const size_t count,
     const size_t total = count > 0 ? count : loop ? 0 : anim->count;
     Buffer extra = { NULL, 0, 0 };
     Buffer out = { NULL, 0, 0 };
-    char move[32];
     size_t i;
-    int rows = 0;
+    int rows = 0, cols = 0;
+    int term_cols = 0, term_rows = 0;
+    bool overflowed = false;
     bool ok = true;
 
     if (loop) {
-        fputs("\x1b[?25l", stdout);  /* Hide cursor */
+        /* Alternate screen buffer keeps scrollback clean and handles resizes */
+        fputs("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H", stdout);
     }
 
     for (i = 0; (total == 0 || i < total) && !interrupted && ok; i++) {
         const Buffer *frame = get_frame(anim, i, &extra);
+        bool check_size = false;
 
         if (frame == NULL) {
             print_error("out of memory");
@@ -3107,16 +3159,27 @@ int play(const Animation *anim, const Options *options, const size_t count,
             continue;
         }
 
-        if (loop && rows > 0) {
-            snprintf(move, sizeof(move), "\x1b[%dA", rows);  /* Redraw */
-            ok = buffer_puts(&out, move);
-        } else if (!loop && i > 0) {
+        if (loop) {
+            if (resized) {
+                resized = 0;
+                check_size = true;
+                ok = buffer_puts(&out, "\x1b[2J\x1b[H");
+            } else if (i > 0) {
+                ok = buffer_puts(&out, "\x1b[H");
+            } else {
+                check_size = true;
+            }
+        } else if (i > 0) {
             ok = buffer_puts(&out, EOL);
         }
-        if (!ok || (rows = render_frame(&out, anim, frame, options)) < 0 ||
+        if (!ok || (rows = render_frame(&out, anim, frame, options, &cols)) < 0 ||
             !buffer_flush(&out)) {
             ok = false;
             break;
+        }
+
+        if (loop && check_size && get_terminal_size(&term_cols, &term_rows)) {
+            overflowed = cols > term_cols || rows > term_rows;
         }
 
         if (loop) {
@@ -3125,17 +3188,30 @@ int play(const Animation *anim, const Options *options, const size_t count,
     }
 
     if (loop) {
-        /* Erase the last frame, rather than leave it on the screen */
-        if (rows > 0) {
-            printf("\x1b[%dA\x1b[J", rows);
-        }
-        fputs("\x1b[?25h", stdout);  /* Show cursor */
+        /* Wipe the alternate screen before restoring the user's screen */
+        fputs("\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l", stdout);
     }
     fflush(stdout);
+    if (loop && overflowed) {
+        fprintf(stderr,
+                "Warning: QR code (%dx%d) exceeds terminal size (%dx%d); "
+                "try -c or a lower -v" EOL,
+                cols, rows, term_cols, term_rows);
+    }
     free(extra.data);
     free(out.data);
 
-    return (!ok || ferror(stdout)) ? 1 : 0;
+    if (!ok || ferror(stdout)) {
+        return 1;
+    }
+    if (interrupted) {
+        /* Ctrl+C is the normal way to end an infinite interactive animation */
+        if (loop && total == 0 && caught_signal == SIGINT) {
+            return 0;
+        }
+        return 128 + (int)caught_signal;
+    }
+    return 0;
 }
 
 int main(int argc, char *argv[])
@@ -3338,13 +3414,13 @@ int main(int argc, char *argv[])
             if (!interrupted) {
                 print_error("unable to read from STDIN");
             }
-            ret = interrupted ? 130 : 1;
+            ret = interrupted ? 128 + (int)caught_signal : 1;
             goto exit;
         }
     }
 
     if (interrupted) {
-        ret = 130;
+        ret = 128 + (int)caught_signal;
         goto exit;
     }
 

@@ -787,4 +787,51 @@ assert b"\x1b[" not in out_nocolor
 PY
 EOF
 
+check 'uses alt-screen, warns on small terminal, and sets signal exit codes' <<'EOF'
+python3 - "$QR" <<'PY'
+import fcntl, os, signal, struct, sys, termios, time
+try:
+    import pty
+except ImportError:
+    sys.exit(0)
+
+qr_bin = sys.argv[1]
+
+def run_anim(args, rows, cols, send_sig=None):
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execv(qr_bin, [qr_bin] + args)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    chunks = []
+    sent = False
+    while True:
+        try:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+            if send_sig is not None and not sent and b"\x1b[?1049h" in b"".join(chunks):
+                time.sleep(0.05)
+                os.kill(pid, send_sig)
+                sent = True
+        except OSError:
+            break
+    os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status)
+    return os.WEXITSTATUS(status), b"".join(chunks)
+
+code, out = run_anim(["-a", "bbqr-hex", "-n", "2", "-f", "30", "hello"], 10, 10)
+assert code == 0
+assert b"\x1b[?1049h" in out and b"\x1b[?1049l" in out
+assert b"exceeds terminal size (10x10)" in out
+
+code_term, _ = run_anim(["-a", "bbqr-hex", "-v", "1", "-f", "10", "a" * 80], 40, 80, signal.SIGTERM)
+assert code_term == 128 + signal.SIGTERM, f"expected {128 + signal.SIGTERM}, got {code_term}"
+
+code_int, _ = run_anim(["-a", "bbqr-hex", "-v", "1", "-f", "10", "a" * 80], 40, 80, signal.SIGINT)
+assert code_int == 0, f"expected 0, got {code_int}"
+PY
+EOF
+
 finish
