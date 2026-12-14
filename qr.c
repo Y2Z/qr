@@ -1604,24 +1604,40 @@ done:
 /* Input data                                                                */
 /*****************************************************************************/
 
-/* Valid UTF-8 without NUL bytes */
+/* Valid RFC 3629 UTF-8 without NUL bytes */
 static bool is_utf8(const unsigned char *s, const size_t size)
 {
     size_t i = 0;
-    int n;
 
     while (i < size) {
         const unsigned char c = s[i++];
+        unsigned char lo = 0x80, hi = 0xBF;
+        int n;
 
-        if (c == 0)                  return false;
-        else if (c < 0x80)           n = 0;
-        else if ((c & 0xE0) == 0xC0) n = 1;
-        else if ((c & 0xF0) == 0xE0) n = 2;
-        else if ((c & 0xF8) == 0xF0) n = 3;
-        else                         return false;
+        if (c == 0) {
+            return false;
+        } else if (c < 0x80) {
+            continue;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            n = 1;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            n = 2;
+            if (c == 0xE0) lo = 0xA0;  /* Reject overlong */
+            if (c == 0xED) hi = 0x9F;  /* Reject UTF-16 surrogates */
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            n = 3;
+            if (c == 0xF0) lo = 0x90;  /* Reject overlong */
+            if (c == 0xF4) hi = 0x8F;  /* Reject > U+10FFFF */
+        } else {
+            return false;
+        }
 
-        for (; n > 0; n--, i++) {
-            if (i >= size || (s[i] & 0xC0) != 0x80) {
+        if (i + (size_t)n > size || s[i] < lo || s[i] > hi) {
+            return false;
+        }
+        i++;
+        for (n--; n > 0; n--, i++) {
+            if ((s[i] & 0xC0) != 0x80) {
                 return false;
             }
         }

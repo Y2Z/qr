@@ -720,4 +720,17 @@ check 'fast-fails on oversized single-QR input' 1 '' 'Error: input is too long f
 head -c 200000 /dev/zero | qr
 EOF
 
+check 'classifies invalid UTF-8 sequences as binary' 0 'B$HB0100C080
+B$HB0100E09FBF
+B$HB0100EDA080
+B$HB0100F4908080
+B$HU0100F48FBFBF
+' <<'EOF'
+printf '\300\200' | qr -a bbqr-hex -r
+printf '\340\237\277' | qr -a bbqr-hex -r
+printf '\355\240\200' | qr -a bbqr-hex -r
+printf '\364\220\200\200' | qr -a bbqr-hex -r
+printf '\364\217\277\277' | qr -a bbqr-hex -r
+EOF
+
 finish
