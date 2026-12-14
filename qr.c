@@ -530,16 +530,13 @@ static unsigned char gf_mul(unsigned char x, unsigned char y)
     return z;
 }
 
-/* Reed-Solomon error correction codewords of a block */
-static void reed_solomon(const unsigned char *data, const int size,
-                         const int degree, unsigned char *ecc)
+/* Product of (x - 2^i) for i < degree, leading term omitted */
+static void rs_generator(const int degree, unsigned char *generator)
 {
-    unsigned char generator[30];
     unsigned char root = 1;
     int i, j;
 
-    /* Product of (x - 2^i) for i < degree, leading term omitted */
-    memset(generator, 0, sizeof(generator));
+    memset(generator, 0, (size_t)degree);
     generator[degree - 1] = 1;
     for (i = 0; i < degree; i++) {
         for (j = 0; j < degree; j++) {
@@ -550,6 +547,14 @@ static void reed_solomon(const unsigned char *data, const int size,
         }
         root = gf_mul(root, 0x02);
     }
+}
+
+/* Reed-Solomon error correction codewords of a block */
+static void reed_solomon(const unsigned char *data, const int size,
+                         const unsigned char *generator, const int degree,
+                         unsigned char *ecc)
+{
+    int i, j;
 
     /* Remainder of the division by the generator */
     memset(ecc, 0, (size_t)degree);
@@ -576,13 +581,15 @@ static void interleave(const unsigned char *data, const int version,
     const int short_blocks = blocks - raw % blocks;
     const int short_data = raw / blocks - ecc_len;
     const int data_len = data_codewords(version, level);
+    unsigned char generator[30];
     unsigned char ecc[30];
     int b, j, k;
 
+    rs_generator(ecc_len, generator);
     for (b = 0; b < blocks; b++) {
         const int len = short_data + (b < short_blocks ? 0 : 1);
 
-        reed_solomon(data, len, ecc_len, ecc);
+        reed_solomon(data, len, generator, ecc_len, ecc);
         for (j = 0, k = b; j < len; j++, k += blocks) {
             if (j == short_data) {
                 k -= short_blocks;  /* Only long blocks have this byte */
@@ -3054,6 +3061,30 @@ static void scrub_stack_now(void)
 /* Called through a volatile pointer, so that it can't be inlined into main() */
 static void (*const volatile scrub_stack)(void) = scrub_stack_now;
 
+/* Monotonic timestamp in nanoseconds, or 0 if unavailable */
+static int64_t monotonic_ns(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&now)) {
+        return 0;
+    }
+    return (int64_t)((now.QuadPart / freq.QuadPart) * 1000000000LL +
+                     (now.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
 /* Wait for the given number of nanoseconds, or until interrupted */
 static void wait_ns(const long ns)
 {
@@ -3130,6 +3161,10 @@ int play(const Animation *anim, const Options *options, const size_t count,
     const bool loop = !options->raw && terminal &&
                       (anim->count > 1 || count > 1);
     const size_t total = count > 0 ? count : loop ? 0 : anim->count;
+    const bool use_cache = loop && anim->more == NULL && anim->count <= 64;
+    Buffer *cache = NULL;
+    int *cache_cols = NULL;
+    int *cache_rows = NULL;
     Buffer extra = { NULL, 0, 0 };
     Buffer out = { NULL, 0, 0 };
     size_t i;
@@ -3138,12 +3173,27 @@ int play(const Animation *anim, const Options *options, const size_t count,
     bool overflowed = false;
     bool ok = true;
 
+    if (use_cache) {
+        cache = calloc(anim->count, sizeof(Buffer));
+        cache_cols = calloc(anim->count, sizeof(int));
+        cache_rows = calloc(anim->count, sizeof(int));
+        if (cache == NULL || cache_cols == NULL || cache_rows == NULL) {
+            free(cache);
+            free(cache_cols);
+            free(cache_rows);
+            cache = NULL;
+            cache_cols = NULL;
+            cache_rows = NULL;
+        }
+    }
+
     if (loop) {
         /* Alternate screen buffer keeps scrollback clean and handles resizes */
         fputs("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H", stdout);
     }
 
     for (i = 0; (total == 0 || i < total) && !interrupted && ok; i++) {
+        const int64_t start_ns = loop ? monotonic_ns() : 0;
         const Buffer *frame = get_frame(anim, i, &extra);
         bool check_size = false;
 
@@ -3172,8 +3222,25 @@ int play(const Animation *anim, const Options *options, const size_t count,
         } else if (i > 0) {
             ok = buffer_puts(&out, EOL);
         }
-        if (!ok || (rows = render_frame(&out, anim, frame, options, &cols)) < 0 ||
-            !buffer_flush(&out)) {
+        if (ok && cache != NULL) {
+            const size_t slot = i % anim->count;
+            if (cache[slot].data == NULL) {
+                cache_rows[slot] = render_frame(&cache[slot], anim, frame,
+                                                options, &cache_cols[slot]);
+                if (cache_rows[slot] < 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                cols = cache_cols[slot];
+                rows = cache_rows[slot];
+                ok = buffer_append(&out, cache[slot].data, cache[slot].size);
+            }
+        } else if (ok) {
+            rows = render_frame(&out, anim, frame, options, &cols);
+            ok = rows >= 0;
+        }
+        if (!ok || !buffer_flush(&out)) {
             ok = false;
             break;
         }
@@ -3183,7 +3250,16 @@ int play(const Animation *anim, const Options *options, const size_t count,
         }
 
         if (loop) {
-            wait_ns(frame_ns);
+            long delay_ns = frame_ns;
+            if (start_ns > 0) {
+                const int64_t elapsed = monotonic_ns() - start_ns;
+                if (elapsed > 0) {
+                    delay_ns = elapsed < frame_ns ? frame_ns - (long)elapsed : 0;
+                }
+            }
+            if (delay_ns > 0) {
+                wait_ns(delay_ns);
+            }
         }
     }
 
@@ -3197,6 +3273,14 @@ int play(const Animation *anim, const Options *options, const size_t count,
                 "Warning: QR code (%dx%d) exceeds terminal size (%dx%d); "
                 "try -c or a lower -v" EOL,
                 cols, rows, term_cols, term_rows);
+    }
+    if (cache != NULL) {
+        for (i = 0; i < anim->count; i++) {
+            free(cache[i].data);
+        }
+        free(cache);
+        free(cache_cols);
+        free(cache_rows);
     }
     free(extra.data);
     free(out.data);
