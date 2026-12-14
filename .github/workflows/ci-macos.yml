@@ -39,6 +39,14 @@ jobs:
     - name: Test
       run: make test FONT="$FONT" < /dev/null
 
+    - name: Test (ASan + UBSan)
+      run: |
+        make clean
+        make CPPFLAGS="$CPPFLAGS" CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="$LDFLAGS -fsanitize=address,undefined"
+        make test FONT="$FONT" < /dev/null
+        make clean
+        make CPPFLAGS="$CPPFLAGS" LDFLAGS="$LDFLAGS"
+
     - name: Install
       run: sudo make PREFIX=/usr/local install
 

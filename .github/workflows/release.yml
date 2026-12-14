@@ -11,6 +11,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   linux:
@@ -44,7 +46,11 @@ jobs:
         ./qr Success
 
     - name: Package
-      run: tar -czf qr-linux-${{ matrix.arch }}.tar.gz qr LICENSE
+      run: tar -czf qr-linux-${{ matrix.arch }}.tar.gz qr qr.1 LICENSE
+
+    - uses: actions/attest-build-provenance@v2
+      with:
+        subject-path: qr-linux-${{ matrix.arch }}.tar.gz
 
     - uses: actions/upload-artifact@v4
       with:
@@ -56,6 +62,43 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: gh release upload "${{ github.event.release.tag_name }}" qr-linux-${{ matrix.arch }}.tar.gz --clobber
+
+  macos:
+
+    runs-on: macos-14
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Build binary
+      run: |
+        make
+        strip qr
+
+    - name: Check binary
+      run: |
+        file qr
+        otool -L qr
+        ./qr -V
+        ./qr Success
+
+    - name: Package
+      run: tar -czf qr-macos-arm64.tar.gz qr qr.1 LICENSE
+
+    - uses: actions/attest-build-provenance@v2
+      with:
+        subject-path: qr-macos-arm64.tar.gz
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: qr-macos-arm64
+        path: qr-macos-arm64.tar.gz
+
+    - name: Upload to release
+      if: github.event_name == 'release'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release upload "${{ github.event.release.tag_name }}" qr-macos-arm64.tar.gz --clobber
 
   windows:
 
@@ -89,6 +132,10 @@ jobs:
         ./qr.exe -V
         ./qr.exe Success
 
+    - uses: actions/attest-build-provenance@v2
+      with:
+        subject-path: qr.exe
+
     - uses: actions/upload-artifact@v4
       with:
         name: qr-windows-x86_64
@@ -100,3 +147,31 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: gh release upload "${{ github.event.release.tag_name }}" qr.exe --clobber
+
+  checksums:
+
+    runs-on: ubuntu-24.04
+    needs: [ linux, macos, windows ]
+
+    steps:
+    - uses: actions/download-artifact@v4
+      with:
+        path: dist
+        merge-multiple: true
+
+    - name: Generate SHA-256 checksums
+      working-directory: dist
+      run: |
+        sha256sum qr-linux-x86_64.tar.gz qr-linux-arm64.tar.gz qr-macos-arm64.tar.gz qr.exe > SHA256SUMS.txt
+        cat SHA256SUMS.txt
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: SHA256SUMS
+        path: dist/SHA256SUMS.txt
+
+    - name: Upload checksums to release
+      if: github.event_name == 'release'
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh release upload "${{ github.event.release.tag_name }}" dist/SHA256SUMS.txt --clobber

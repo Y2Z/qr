@@ -204,7 +204,10 @@ binaries:
 
  - `qr-linux-x86_64.tar.gz` and `qr-linux-arm64.tar.gz` for Linux, each
    containing a statically linked `qr` that runs on any distribution
+ - `qr-macos-arm64.tar.gz` for Apple Silicon macOS (links only system libraries)
  - `qr.exe` for Windows (x86_64)
+ - `SHA256SUMS.txt` with SHA-256 checksums for all release artifacts (along
+   with GitHub build provenance attestations)
 
 They have [zlib](https://zlib.net) built in.
 
