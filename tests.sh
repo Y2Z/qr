@@ -789,9 +789,9 @@ EOF
 
 check 'uses alt-screen, warns on small terminal, and sets signal exit codes' <<'EOF'
 python3 - "$QR" <<'PY'
-import fcntl, os, signal, struct, sys, termios, time
+import os, signal, struct, sys, time
 try:
-    import pty
+    import fcntl, pty, termios
 except ImportError:
     sys.exit(0)
 
@@ -800,8 +800,9 @@ qr_bin = sys.argv[1]
 def run_anim(args, rows, cols, send_sig=None):
     pid, fd = pty.fork()
     if pid == 0:
+        fcntl.ioctl(sys.stdout.fileno(), termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
         os.execv(qr_bin, [qr_bin] + args)
-    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     chunks = []
     sent = False
     while True:
