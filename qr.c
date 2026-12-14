@@ -6,6 +6,7 @@
  *
  */
 
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1065,6 +1066,10 @@ char *read_stream(FILE *stream, size_t *size)
         length += n;
 
         if (length == capacity - 1) {
+            if (capacity > SIZE_MAX / 2) {
+                free(buffer);
+                return NULL;
+            }
             capacity *= 2;
             if ((tmp = realloc(buffer, capacity)) == NULL) {
                 free(buffer);
@@ -1365,12 +1370,20 @@ int get_data_type(const char *name)
 
 bool buffer_append(Buffer *buf, const void *data, const size_t size)
 {
+    if (size > SIZE_MAX - buf->size - 1) {
+        return false;
+    }
     /* Grow geometrically: every reallocation copies (and wipes) it all */
     if (buf->size + size + 1 > buf->capacity) {
+        const size_t needed = buf->size + size + 1;
         size_t capacity = buf->capacity > 0 ? buf->capacity : 64;
         unsigned char *tmp;
 
-        while (capacity < buf->size + size + 1) {
+        while (capacity < needed) {
+            if (capacity > SIZE_MAX / 2) {
+                capacity = needed;
+                break;
+            }
             capacity *= 2;
         }
         if ((tmp = realloc(buf->data, capacity)) == NULL) {
@@ -1379,7 +1392,9 @@ bool buffer_append(Buffer *buf, const void *data, const size_t size)
         buf->data = tmp;
         buf->capacity = capacity;
     }
-    memcpy(buf->data + buf->size, data, size);
+    if (size > 0) {
+        memcpy(buf->data + buf->size, data, size);
+    }
     buf->size += size;
     buf->data[buf->size] = '\0';
     return true;
@@ -1571,6 +1586,8 @@ bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
 {
     z_stream z;
     unsigned char chunk[4096];
+    const unsigned char *in = data;
+    size_t remaining = size;
     int status;
     bool ok = false;
 
@@ -1581,12 +1598,17 @@ bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
                      Z_DEFAULT_STRATEGY) != Z_OK) {
         return false;
     }
-    z.next_in = (unsigned char *)data;
-    z.avail_in = (uInt)size;
     do {
+        if (z.avail_in == 0 && remaining > 0) {
+            const uInt step = remaining > UINT_MAX ? UINT_MAX : (uInt)remaining;
+            z.next_in = (unsigned char *)in;
+            z.avail_in = step;
+            in += step;
+            remaining -= step;
+        }
         z.next_out = chunk;
         z.avail_out = sizeof(chunk);
-        status = deflate(&z, Z_FINISH);
+        status = deflate(&z, remaining == 0 ? Z_FINISH : Z_NO_FLUSH);
         if (status == Z_STREAM_ERROR ||
             !buffer_append(out, chunk, sizeof(chunk) - z.avail_out)) {
             goto done;
@@ -1663,6 +1685,19 @@ static bool strip_whitespace(Buffer *out, const char *text, const size_t size)
     return true;
 }
 
+static bool is_ascii_text(const unsigned char *s, const size_t size)
+{
+    size_t i;
+
+    for (i = 0; i < size; i++) {
+        const unsigned char c = s[i];
+        if (!((c >= 0x20 && c <= 0x7E) || c == '\t' || c == '\r' || c == '\n')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /*
  * Turn the input into the bytes to transmit.  PSBTs are accepted as binary,
  * base64 (as printed by Bitcoin Core) or hex; transactions as binary or hex.
@@ -1719,13 +1754,18 @@ bool prepare_data(Buffer *out, DataType *type, const char *input,
                                                             : TYPE_BINARY;
     }
 
-    /* Hex transaction */
-    if (*type == TYPE_TX &&
-        hex_decode(out, (char *)compact.data, compact.size)) {
-        ok = true;
-        goto done;
+    /* Hex or binary transaction */
+    if (*type == TYPE_TX) {
+        if (hex_decode(out, (char *)compact.data, compact.size)) {
+            ok = true;
+            goto done;
+        }
+        buffer_clear(out);
+        if (is_ascii_text((const unsigned char *)input, size)) {
+            print_error("input is not a valid hex transaction");
+            goto done;
+        }
     }
-    buffer_clear(out);
 
     ok = buffer_append(out, input, size);
 

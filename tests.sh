@@ -733,4 +733,15 @@ printf '\364\220\200\200' | qr -a bbqr-hex -r
 printf '\364\217\277\277' | qr -a bbqr-hex -r
 EOF
 
+check 'rejects malformed hex for -t tx while accepting binary transactions' 0 'exit 1
+exit 1
+B$HT01000200000001
+' 'Error: input is not a valid hex transaction
+Error: input is not a valid hex transaction
+' <<'EOF'
+printf '0200abc' | qr -a bbqr-hex -t tx -r; echo "exit $?"
+printf '0200zzzz' | qr -a bbqr-hex -t tx -r; echo "exit $?"
+printf '\002\000\000\000\001' | qr -a bbqr-hex -t tx -r
+EOF
+
 finish
