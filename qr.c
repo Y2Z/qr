@@ -1982,7 +1982,10 @@ static double xoshiro_double(Xoshiro256 *rng)
 static uint64_t xoshiro_int(Xoshiro256 *rng, const uint64_t low,
                             const uint64_t high)
 {
-    return (uint64_t)(xoshiro_double(rng) * (double)(high - low + 1)) + low;
+    /* Guard against xoshiro_double() rounding up to 1.0 near UINT64_MAX */
+    const uint64_t value =
+        (uint64_t)(xoshiro_double(rng) * (double)(high - low + 1)) + low;
+    return value > high ? high : value;
 }
 
 /*
@@ -2059,7 +2062,10 @@ static size_t sampler_next(const DegreeSampler *ds, Xoshiro256 *rng)
 {
     const double r1 = xoshiro_double(rng);
     const double r2 = xoshiro_double(rng);
-    const size_t i = (size_t)((double)ds->count * r1);
+    size_t i = (size_t)((double)ds->count * r1);
+    if (i >= ds->count) {
+        i = ds->count - 1;
+    }
     return r2 < ds->probs[i] ? i : ds->aliases[i];
 }
 
@@ -2301,6 +2307,10 @@ bool ur_split(Animation *anim, const DataType type, const unsigned char *data,
     /* Multiple parts: the smallest number of equally-sized fragments
        (of at least 10 bytes, like the reference) that fit */
     for (ur->seq_len = 2;; ur->seq_len++) {
+        if (ur->seq_len > UR_MAX_SEQ_NUM) {
+            print_error("data too large for UR, try a higher QR version (-v)");
+            goto fail;
+        }
         ur->fragment_len = (ur->message.size + ur->seq_len - 1) / ur->seq_len;
         if (ur->fragment_len < 10) {
             print_error("QR version too small for UR");
