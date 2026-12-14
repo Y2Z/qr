@@ -31,6 +31,7 @@ or
     -i  invert colors
     -p  force colorless output
     -u  add a UTF-8 BOM to the encoded data
+    -U  signal UTF-8 via ECI 26 (without a BOM)
     -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
     -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
     -f  frame rate    [1-30] (frames per second, the default is 4)

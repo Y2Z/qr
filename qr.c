@@ -875,7 +875,7 @@ static long penalty(const Matrix *m)
 /* Draw the symbol for the given segments; mask -1 picks the best one */
 static QRcode *draw_symbol(const unsigned char *data, const Segment *segments,
                            const size_t count, const int version,
-                           const QRecLevel level, int mask)
+                           const QRecLevel level, int mask, const bool eci)
 {
     const int capacity = data_codewords(version, level);
     const int raw = raw_modules(version) / 8;
@@ -894,6 +894,12 @@ static QRcode *draw_symbol(const unsigned char *data, const Segment *segments,
         free(code);
         code = NULL;
         goto done;
+    }
+
+    /* Optional ECI 000026 (UTF-8) header: 4-bit mode 0111 + 8-bit number 26 */
+    if (eci) {
+        put_bits(stream, &pos, 7, 4);
+        put_bits(stream, &pos, 26, 8);
     }
 
     /* Data bits, terminator, padding to a byte, then pad codewords */
@@ -948,7 +954,7 @@ done:
 static QRcode *qr_encode(const unsigned char *data, const size_t size,
                          const int version, const QRecLevel level,
                          const QRencodeMode mode, const bool mixed,
-                         const int mask, const char **error)
+                         const int mask, const bool eci, const char **error)
 {
     static const char *const unfit[] = {
         "input can't be encoded in numeric mode (-m n)",
@@ -983,7 +989,7 @@ static QRcode *qr_encode(const unsigned char *data, const size_t size,
 
     for (v = version > 0 ? version : 1; v <= QRSPEC_VERSION_MAX; v++) {
         const int g = v <= 9 ? 0 : v <= 26 ? 1 : 2;
-        size_t bits = 0;
+        size_t bits = eci ? 12 : 0;
 
         /* The best split depends on the character count lengths */
         if (mixed && g != group) {
@@ -1005,7 +1011,7 @@ static QRcode *qr_encode(const unsigned char *data, const size_t size,
         }
         if (bits <= (size_t)data_codewords(v, level) * 8) {
             code = draw_symbol(data, mixed ? segments : &single,
-                               mixed ? count : 1, v, level, mask);
+                               mixed ? count : 1, v, level, mask, eci);
             reason = "out of memory";
             break;
         }
@@ -1036,6 +1042,7 @@ typedef struct {
     bool  invert;
     bool  plain;
     bool  unicode;
+    bool  eci;         /* Prefix with ECI 000026 (UTF-8) header */
     int   format;      /* Format (animated QR codes) */
     int   data_type;   /* DataType (animated QR codes) */
     char  ur_type[64]; /* Custom UR type (empty = default BYTES / CRYPTO-PSBT) */
@@ -1063,6 +1070,7 @@ const char *help_msg =
     "  -i  invert colors" EOL
     "  -p  force colorless output" EOL
     "  -u  add a UTF-8 BOM to the encoded data" EOL
+    "  -U  signal UTF-8 via ECI 26 (without a BOM)" EOL
     "  -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
     "  -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)" EOL
     "  -f  frame rate    [1-30] (frames per second, the default is 4)" EOL
@@ -1321,7 +1329,7 @@ QRcode *encode_as(const char *str, const size_t size, const int version,
                   const QRecLevel level, const QRencodeMode mode)
 {
     return qr_encode((const unsigned char *)str, size, version, level, mode,
-                     false, -1, NULL);
+                     false, -1, false, NULL);
 }
 
 /*
@@ -1331,10 +1339,10 @@ QRcode *encode_as(const char *str, const size_t size, const int version,
  */
 QRcode *encode(const char *str, const size_t size, const int version,
                const QRecLevel level, const QRencodeMode mode,
-               const char **error)
+               const bool eci, const char **error)
 {
     return qr_encode((const unsigned char *)str, size, version, level, mode,
-                     mode == QR_MODE_8 || mode == QR_MODE_KANJI, -1, error);
+                     mode == QR_MODE_8 || mode == QR_MODE_KANJI, -1, eci, error);
 }
 
 /*****************************************************************************/
@@ -3374,6 +3382,8 @@ int main(int argc, char *argv[])
         .border = 1,
         .invert = false,
         .plain = false,
+        .unicode = false,
+        .eci = false,
         .format = FORMAT_NONE,
         .data_type = TYPE_AUTO,
         .fps = ANIM_FPS,
@@ -3391,7 +3401,7 @@ int main(int argc, char *argv[])
         const int prev_optind = optind;
 
         if (end_of_options ||
-            (c = getopt(argc, argv, GETOPT_PREFIX "m:v:e:lcb:ipua:t:f:n:rhV")) == -1) {
+            (c = getopt(argc, argv, GETOPT_PREFIX "m:v:e:lcb:ipuUa:t:f:n:rhV")) == -1) {
             if (!end_of_options && optind > prev_optind &&
                 strcmp(argv[optind - 1], "--") == 0) {
                 end_of_options = true;
@@ -3469,6 +3479,10 @@ int main(int argc, char *argv[])
                 options.unicode = true;
                 break;
 
+            case 'U':
+                options.eci = true;
+                break;
+
             case 'a':
                 if ((options.format = get_format(optarg)) == FORMAT_NONE) {
                     goto invalid_options;
@@ -3535,8 +3549,9 @@ int main(int argc, char *argv[])
         print_error("-t ur:... works only with -a ur");
         ret = 1;
         goto exit;
-    } else if (mode_set || options.unicode) {
+    } else if (mode_set || options.unicode || options.eci) {
         print_error(options.unicode ? "-u can't be used with -a"
+                    : options.eci   ? "-U can't be used with -a"
                                     : "-m can't be used with -a");
         ret = 1;
         goto exit;
@@ -3641,7 +3656,7 @@ int main(int argc, char *argv[])
 
     const char *error = NULL;
     QRcode *qr = encode(str, str_size, options.version, options.ec_level,
-                        options.encode_mode, &error);
+                        options.encode_mode, options.eci, &error);
     free(str_bom);
 
     /* Bail out if unable to encode the data */

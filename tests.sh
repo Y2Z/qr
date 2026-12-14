@@ -253,6 +253,7 @@ Options:
   -i  invert colors
   -p  force colorless output
   -u  add a UTF-8 BOM to the encoded data
+  -U  signal UTF-8 via ECI 26 (without a BOM)
   -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
   -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
   -f  frame rate    [1-30] (frames per second, the default is 4)
@@ -435,6 +436,7 @@ check 'rejects options that need -a, or that can'"'"'t go with it' 0 '1
 1
 1
 1
+1
 ' 'Error: -t works only with -a
 Error: -r works only with -a
 Error: -n works only with -a
@@ -442,6 +444,7 @@ Error: -f works only with -a
 Error: -m can'"'"'t be used with -a
 Error: -m can'"'"'t be used with -a
 Error: -u can'"'"'t be used with -a
+Error: -U can'"'"'t be used with -a
 ' <<'EOF'
 qr -t psbt foo; echo $?
 qr -r foo; echo $?
@@ -450,6 +453,7 @@ qr -f 2 foo; echo $?
 qr -a bbqr -m n 1; echo $?
 qr -a bbqr -m 8 1; echo $?
 qr -a bbqr -u -r hi; echo $?
+qr -a bbqr -U -r hi; echo $?
 EOF
 
 check 'outputs the requested number of frames' 0 'B$HU010068656C6C6F
@@ -852,6 +856,75 @@ qr -a bbqr -t ur:crypto-seed -r hi; echo $?
 qr -a ur -t ur: -r hi 2> /dev/null; echo $?
 qr -a ur -t ur:1bad -r hi 2> /dev/null; echo $?
 qr -a ur -t ur:bad_type -r hi 2> /dev/null; echo $?
+EOF
+
+check 'encodes UTF-8 ECI 26 header (-U) in QR bit stream' 0 '23
+23
+27
+23
+' <<'EOF'
+qr -p -l -U aaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l -U aaaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l -U aaaaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l aaaaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l -U Hello > eci.txt
+python3 - <<'PY'
+lines = [l.rstrip("\r\n") for l in open("eci.txt", encoding="utf-8")]
+# Strip 1-module border (top/bottom row, 2 chars left/right per module)
+grid = []
+for row in lines[1:-1]:
+    mods = [0 if row[i:i+2] == "██" else 1 for i in range(2, len(row) - 2, 2)]
+    grid.append(mods)
+n = len(grid)
+assert n == 21
+# Read format bits (8,0..5), (8,7), (8,8), (7,8), (5..0,8)
+fcoords = [(8,i) for i in range(6)] + [(8,7),(8,8),(7,8)] + [(5-i,8) for i in range(6)]
+fmt = 0
+for idx, (x, y) in enumerate(fcoords):
+    fmt |= grid[y][x] << idx
+fmt ^= 0x5412
+mask = (fmt >> 10) & 7
+def is_func(x, y):
+    if x == 6 or y == 6: return True
+    if x < 9 and y < 9: return True
+    if x >= n - 8 and y < 9: return True
+    if x < 9 and y >= n - 8: return True
+    return False
+def mflip(x, y):
+    return [
+        (x + y) % 2 == 0, y % 2 == 0, x % 3 == 0, (x + y) % 3 == 0,
+        (x // 3 + y // 2) % 2 == 0, (x * y) % 2 + (x * y) % 3 == 0,
+        ((x * y) % 2 + (x * y) % 3) % 2 == 0,
+        ((x + y) % 2 + (x * y) % 3) % 2 == 0,
+    ][mask]
+bits = []
+right = n - 1
+while right >= 1:
+    if right == 6: right = 5
+    upward = ((right + 1) & 2) == 0
+    for vert in range(n):
+        y = n - 1 - vert if upward else vert
+        for j in range(2):
+            x = right - j
+            if not is_func(x, y):
+                bits.append(grid[y][x] ^ (1 if mflip(x, y) else 0))
+    right -= 2
+bitstr = "".join(str(b) for b in bits)
+# ECI mode (0111) + ECI 26 (00011010) + 8-bit mode (0100) + len 5 (00000101) + "Hello"
+assert bitstr[:4] == "0111", bitstr[:24]
+assert int(bitstr[4:12], 2) == 26
+assert bitstr[12:16] == "0100"
+assert int(bitstr[16:24], 2) == 5
+payload = bytes(int(bitstr[24 + 8*k : 32 + 8*k], 2) for k in range(5))
+assert payload == b"Hello", payload
+PY
+EOF
+
+check 'scans UTF-8 ECI 26 QR codes without adding a BOM' <<'EOF'
+qr -p -l -b 4 -U Hello | scan 0 -Sbinary > decoded
+printf 'Hello' | cmp - decoded
+qr -p -l -b 4 -U "$INPUT" | scan 0 --raw | tr -d '\r' > decoded_utf8
+printf '%s\n' "$INPUT" | cmp - decoded_utf8
 EOF
 
 finish

@@ -97,6 +97,12 @@ present.
 Cannot be used with
 .BR \-a .
 .TP
+.B \-U
+Prefix the QR bit stream with an ECI 000026 (UTF-8) header so scanners
+interpret the payload as UTF-8 without altering the decoded bytes with a BOM.
+Cannot be used with
+.BR \-a .
+.TP
 .BI \-a " FORMAT"
 Animate data using one of:
 .BR bbqr ,
