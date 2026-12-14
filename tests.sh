@@ -352,7 +352,7 @@ test "$(echo bar | qr -p foo)" = "$(qr -p foo < /dev/null)"
 EOF
 
 check 'rejects invalid option values' <<'EOF'
-for o in '-e z' '-e lol' '-v abc' '-v 41' '-b 0' '-b 2x' '-m x'; do
+for o in '-e z' '-e lol' '-v 0' '-v abc' '-v 41' '-b 0' '-b 2x' '-m x'; do
     qr $o foo 2> /dev/null && echo "accepted: $o"
 done
 true
@@ -434,10 +434,12 @@ check 'rejects options that need -a, or that can'"'"'t go with it' 0 '1
 1
 1
 1
+1
 ' 'Error: -t works only with -a
 Error: -r works only with -a
 Error: -n works only with -a
 Error: -f works only with -a
+Error: -m can'"'"'t be used with -a
 Error: -m can'"'"'t be used with -a
 Error: -u can'"'"'t be used with -a
 ' <<'EOF'
@@ -446,6 +448,7 @@ qr -r foo; echo $?
 qr -n 2 foo; echo $?
 qr -f 2 foo; echo $?
 qr -a bbqr -m n 1; echo $?
+qr -a bbqr -m 8 1; echo $?
 qr -a bbqr -u -r hi; echo $?
 EOF
 

@@ -1278,7 +1278,8 @@ QRcode *encode_as(const char *str, const size_t size, const int version,
 }
 
 /*
- * Encode the input as the best mix of modes, unless one is forced (-m).
+ * Encode the input as the best mix of modes (with Kanji allowed for -m k),
+ * or as a single segment when numeric (-m n) or alphanumeric (-m a) is forced.
  * On failure, *error tells why.
  */
 QRcode *encode(const char *str, const size_t size, const int version,
@@ -3033,6 +3034,7 @@ int main(int argc, char *argv[])
         .frames = 0,
         .raw = false
     };
+    bool mode_set = false;
     bool type_set = false;
     bool fps_set = false;
     bool version_set = false;
@@ -3078,10 +3080,11 @@ int main(int argc, char *argv[])
                 if (options.encode_mode == QR_MODE_NUL) {
                     goto invalid_options;
                 }
+                mode_set = true;
                 break;
 
             case 'v':
-                if (!parse_int(optarg, 0, QRSPEC_VERSION_MAX, &options.version)) {
+                if (!parse_int(optarg, 1, QRSPEC_VERSION_MAX, &options.version)) {
                     goto invalid_options;
                 }
                 version_set = true;
@@ -3177,7 +3180,7 @@ int main(int argc, char *argv[])
             ret = 1;
             goto exit;
         }
-    } else if (options.encode_mode != QR_MODE_8 || options.unicode) {
+    } else if (mode_set || options.unicode) {
         print_error(options.unicode ? "-u can't be used with -a"
                                     : "-m can't be used with -a");
         ret = 1;
