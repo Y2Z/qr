@@ -143,13 +143,35 @@ static const char *const glyphs[16] = {
     "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█",
 };
 
-/* ANSI terminal colors */
-#define FG_WH     "\x1b[37m"
+/* ANSI terminal color reset codes */
 #define FG_DF     "\x1b[39m"
-#define BG_BK     "\x1b[40m"
 #define BG_DF     "\x1b[49m"
-#define BGBK_FGWH BG_BK FG_WH
 #define BGDF_FGDF BG_DF FG_DF
+
+/* High-contrast black-bg / white-fg sequence that resists 16-color themes */
+static const char *terminal_color_seq(void)
+{
+    const char *colorterm = getenv("COLORTERM");
+    const char *term = getenv("TERM");
+
+    if (colorterm != NULL && (strcmp(colorterm, "truecolor") == 0 ||
+                              strcmp(colorterm, "24bit") == 0)) {
+        return "\x1b[48;2;0;0;0m\x1b[38;2;255;255;255m";
+    }
+#ifdef _WIN32
+    (void)term;
+    return "\x1b[48;5;16m\x1b[38;5;231m";
+#else
+    if (term != NULL &&
+        (strstr(term, "256color") != NULL || strstr(term, "xterm") != NULL ||
+         strstr(term, "screen") != NULL || strstr(term, "tmux") != NULL ||
+         strstr(term, "alacritty") != NULL || strstr(term, "kitty") != NULL ||
+         strstr(term, "foot") != NULL || strstr(term, "ghostty") != NULL)) {
+        return "\x1b[48;5;16m\x1b[38;5;231m";
+    }
+    return "\x1b[40m\x1b[97m";
+#endif
+}
 
 /* Newline character(s) */
 #define EOL "\n"
@@ -1180,6 +1202,7 @@ int render_qr(Buffer *out, const QRcode *code, const int border,
     const int size = code->width + border * 2;
     const int cols = (size * module_w + 1) / 2;
     const int rows = (size * module_h + 1) / 2;
+    const char *const color_on = paint ? terminal_color_seq() : NULL;
     int cx, cy, q;
     bool ok = true;
 
@@ -1187,7 +1210,7 @@ int render_qr(Buffer *out, const QRcode *code, const int border,
         bool reset_bg = false;
 
         if (paint) {
-            ok = ok && buffer_puts(out, BGBK_FGWH);
+            ok = ok && buffer_puts(out, color_on);
         }
 
         for (cx = 0; cx < cols; cx++) {
@@ -3334,9 +3357,12 @@ int main(int argc, char *argv[])
     }
     lock_memory(input_buf, str_size);
 
-    /* Enforce colorless output mode for non-terminal environments */
-    if (!terminal) {
-        options.plain = true;
+    /* Enforce colorless output for non-terminals or when NO_COLOR is set */
+    {
+        const char *no_color = getenv("NO_COLOR");
+        if (!terminal || (no_color != NULL && no_color[0] != '\0')) {
+            options.plain = true;
+        }
     }
 
     /*****************************************/

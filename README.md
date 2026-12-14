@@ -39,6 +39,10 @@ or
     -h  print help info and exit
     -V  print version info and exit
 
+Setting the [`NO_COLOR`](https://no-color.org/) environment variable to any
+non-empty value has the same effect as `-p`.  If a scanner has trouble locking
+onto a code, try `-b 4` for the full ISO/IEC 18004 four-module quiet zone.
+
 
 ## Animated QR Codes
 

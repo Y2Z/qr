@@ -744,4 +744,47 @@ printf '0200zzzz' | qr -a bbqr-hex -t tx -r; echo "exit $?"
 printf '\002\000\000\000\001' | qr -a bbqr-hex -t tx -r
 EOF
 
+check 'respects NO_COLOR and emits high-contrast ANSI sequences on a TTY' <<'EOF'
+python3 - "$QR" <<'PY'
+import os, sys
+try:
+    import pty
+except ImportError:
+    sys.exit(0)
+
+qr_bin = sys.argv[1]
+
+def run_pty(env_updates):
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    env.pop("COLORTERM", None)
+    env.update(env_updates)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(qr_bin, [qr_bin, "Hello"], env)
+    chunks = []
+    while True:
+        try:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+    os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    return b"".join(chunks)
+
+out_256 = run_pty({"TERM": "xterm-256color"})
+assert b"\x1b[48;5;16m\x1b[38;5;231m" in out_256
+
+out_true = run_pty({"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+assert b"\x1b[48;2;0;0;0m\x1b[38;2;255;255;255m" in out_true
+
+out_nocolor = run_pty({"TERM": "xterm-256color", "NO_COLOR": "1"})
+assert b"\x1b[" not in out_nocolor
+PY
+EOF
+
 finish
