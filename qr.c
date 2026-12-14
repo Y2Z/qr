@@ -2344,11 +2344,23 @@ bool numbered_split(Animation *anim, const Buffer *text,
 {
     const size_t capacity = qr_capacity(anim->version, level, QR_MODE_8);
     char prefix[48];
-    size_t count, target, start, end, n, i;
+    size_t max_char = 1, count, target, start, end, n, i;
 
     anim->mode = QR_MODE_8;
     if (text->size <= capacity) {
         return animation_add(anim, text->data, text->size);
+    }
+
+    /* Longest single UTF-8 character, so parts never split one */
+    for (i = 0; i < text->size; ) {
+        size_t len = 1;
+        while (i + len < text->size && (text->data[i + len] & 0xC0) == 0x80) {
+            len++;
+        }
+        if (len > max_char) {
+            max_char = len;
+        }
+        i += len;
     }
 
     for (count = 2;; count++) {
@@ -2356,20 +2368,32 @@ bool numbered_split(Animation *anim, const Buffer *text,
                                                    "p%luof%lu ",
                                                    (unsigned long)count,
                                                    (unsigned long)count);
-        if (prefix_len + 1 > capacity || count > text->size) {
+        size_t max_chunk, min_count;
+
+        if (prefix_len + max_char > capacity || count > text->size) {
             print_error("QR version too small for numbered parts");
             return false;
         }
-        target = (text->size + count - 1) / count;
-        if (target + prefix_len > capacity) {
+        max_chunk = capacity - prefix_len;
+        min_count = (text->size + max_chunk - 1) / max_chunk;
+        if (min_count > count) {
+            count = min_count - 1;
             continue;
+        }
+        target = (text->size + count - 1) / count;
+        if (target < max_char) {
+            target = max_char;
         }
         /* Count the parts needed when splitting at character boundaries */
         for (n = 0, start = 0; start < text->size; n++, start = end) {
             end = start + target < text->size ? start + target : text->size;
-            while (end < text->size && end > start + 1 &&
+            while (end < text->size && end > start &&
                    (text->data[end] & 0xC0) == 0x80) {
                 end--;
+            }
+            if (end == start) {
+                print_error("QR version too small for numbered parts");
+                return false;
             }
         }
         if (n <= count) {
@@ -2386,7 +2410,7 @@ bool numbered_split(Animation *anim, const Buffer *text,
         bool ok;
 
         end = start + target < text->size ? start + target : text->size;
-        while (end < text->size && end > start + 1 &&
+        while (end < text->size && end > start &&
                (text->data[end] & 0xC0) == 0x80) {
             end--;
         }

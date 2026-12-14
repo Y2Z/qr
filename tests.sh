@@ -703,4 +703,13 @@ qr -- -foo -h 2> /dev/null; echo $?
 test "$(qr -p -- -h)" = "$(printf '%s' '-h' | qr -p)"
 EOF
 
+check 'rejects numbered parts when QR version cannot hold a UTF-8 character' 0 '1
+9
+' 'Error: QR version too small for numbered parts
+' <<'EOF'
+printf '😀😀😀😀😀😀😀😀😀😀' | qr -a numbered -v 1 -e q -r
+echo $?
+printf '😀😀😀😀😀😀😀😀😀' | qr -a numbered -v 1 -e q -r | wc -l | tr -d ' '
+EOF
+
 finish
