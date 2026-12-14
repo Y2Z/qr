@@ -1038,6 +1038,7 @@ typedef struct {
     bool  unicode;
     int   format;      /* Format (animated QR codes) */
     int   data_type;   /* DataType (animated QR codes) */
+    char  ur_type[64]; /* Custom UR type (empty = default BYTES / CRYPTO-PSBT) */
     int   fps;
     int   frames;      /* Number of frames to output, 0 = default */
     bool  raw;
@@ -1063,7 +1064,7 @@ const char *help_msg =
     "  -p  force colorless output" EOL
     "  -u  add a UTF-8 BOM to the encoded data" EOL
     "  -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
-    "  -t  data type     [auto|psbt|tx|json|cbor|text|binary] (for -a)" EOL
+    "  -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)" EOL
     "  -f  frame rate    [1-30] (frames per second, the default is 4)" EOL
     "  -n  number of frames to output (for -a)" EOL
     "  -r  print frame contents instead of QR codes (for -a)" EOL
@@ -1407,6 +1408,37 @@ int get_data_type(const char *name)
         }
     }
     return -1;
+}
+
+/* Parse a custom UR type ("ur:TYPE") per BCR-2020-005 and uppercase it */
+static bool parse_ur_type(const char *arg, char out[64])
+{
+    const char *p;
+    size_t len = 0;
+
+    if ((arg[0] != 'u' && arg[0] != 'U') ||
+        (arg[1] != 'r' && arg[1] != 'R') || arg[2] != ':') {
+        return false;
+    }
+    p = arg + 3;
+    if (!((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))) {
+        return false;
+    }
+    for (; p[len] != '\0'; len++) {
+        const char c = p[len];
+        if (len >= 63) {
+            return false;
+        }
+        if (c >= 'a' && c <= 'z') {
+            out[len] = (char)(c - 'a' + 'A');
+        } else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+            out[len] = c;
+        } else {
+            return false;
+        }
+    }
+    out[len] = '\0';
+    return true;
 }
 
 bool buffer_append(Buffer *buf, const void *data, const size_t size)
@@ -2221,7 +2253,7 @@ static bool bytewords_append(Buffer *out, const unsigned char *data,
 
 /* Fountain encoder state, used to generate parts on demand */
 typedef struct {
-    char type[32];             /* UR type, e.g. "BYTES" */
+    char type[64];             /* UR type, e.g. "BYTES" or "CRYPTO-OUTPUT" */
     Buffer message;            /* CBOR-encoded data */
     uint32_t checksum;         /* CRC-32 of the message */
     size_t fragment_len;
@@ -2358,8 +2390,9 @@ static void ur_free(void *ctx)
     free(ur);
 }
 
-bool ur_split(Animation *anim, const DataType type, const unsigned char *data,
-              const size_t size, const QRecLevel level)
+bool ur_split(Animation *anim, const DataType type, const char *ur_type,
+              const unsigned char *data, const size_t size,
+              const QRecLevel level)
 {
     UREncoder *ur = calloc(1, sizeof(UREncoder));
     size_t capacity, i;
@@ -2375,11 +2408,19 @@ bool ur_split(Animation *anim, const DataType type, const unsigned char *data,
         return false;
     }
 
-    /* Message is the data as a CBOR byte string; PSBTs have their own type */
-    strcpy(ur->type, type == TYPE_PSBT ? "CRYPTO-PSBT" : "BYTES");
-    if (!cbor_head(&ur->message, 2, size) ||
-        !buffer_append(&ur->message, data, size)) {
-        goto fail;
+    if (ur_type != NULL && ur_type[0] != '\0') {
+        /* Custom UR type: payload is passed through as raw CBOR */
+        strcpy(ur->type, ur_type);
+        if (!buffer_append(&ur->message, data, size)) {
+            goto fail;
+        }
+    } else {
+        /* Message is the data as a CBOR byte string; PSBTs have their own type */
+        strcpy(ur->type, type == TYPE_PSBT ? "CRYPTO-PSBT" : "BYTES");
+        if (!cbor_head(&ur->message, 2, size) ||
+            !buffer_append(&ur->message, data, size)) {
+            goto fail;
+        }
     }
     ur->checksum = (uint32_t)crc32(0, ur->message.data,
                                    (uInt)ur->message.size);
@@ -3435,7 +3476,12 @@ int main(int argc, char *argv[])
                 break;
 
             case 't':
-                if ((options.data_type = get_data_type(optarg)) < 0) {
+                if ((c = get_data_type(optarg)) >= 0) {
+                    options.data_type = c;
+                    options.ur_type[0] = '\0';
+                } else if (parse_ur_type(optarg, options.ur_type)) {
+                    options.data_type = TYPE_CBOR;
+                } else {
                     goto invalid_options;
                 }
                 type_set = true;
@@ -3485,6 +3531,10 @@ int main(int argc, char *argv[])
             ret = 1;
             goto exit;
         }
+    } else if (options.ur_type[0] != '\0' && options.format != FORMAT_UR) {
+        print_error("-t ur:... works only with -a ur");
+        ret = 1;
+        goto exit;
     } else if (mode_set || options.unicode) {
         print_error(options.unicode ? "-u can't be used with -a"
                                     : "-m can't be used with -a");
@@ -3542,7 +3592,8 @@ int main(int argc, char *argv[])
         }
 
         if (ok && options.format == FORMAT_UR) {
-            ok = ur_split(&anim, type, data.data, data.size, options.ec_level);
+            ok = ur_split(&anim, type, options.ur_type,
+                          data.data, data.size, options.ec_level);
         } else if (ok && (options.format == FORMAT_NUMBERED ||
                           options.format == FORMAT_TXQR)) {
             Buffer text = { NULL, 0, 0 };

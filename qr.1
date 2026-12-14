@@ -117,8 +117,15 @@ Data type for
 .BR json ,
 .BR cbor ,
 .BR text ,
+.BR binary ,
 or
-.BR binary .
+.BI ur: TYPE
+(for
+.BR "\-a ur" ,
+sending raw CBOR directly under a custom UR registry type such as
+.B ur:crypto-output
+or
+.BR ur:crypto-hdkey ).
 Default is
 .BR auto .
 .TP

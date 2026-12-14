@@ -254,7 +254,7 @@ Options:
   -p  force colorless output
   -u  add a UTF-8 BOM to the encoded data
   -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
-  -t  data type     [auto|psbt|tx|json|cbor|text|binary] (for -a)
+  -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
   -f  frame rate    [1-30] (frames per second, the default is 4)
   -n  number of frames to output (for -a)
   -r  print frame contents instead of QR codes (for -a)
@@ -833,6 +833,25 @@ assert code_term == 128 + signal.SIGTERM, f"expected {128 + signal.SIGTERM}, got
 code_int, _ = run_anim(["-a", "bbqr-hex", "-v", "1", "-f", "10", "a" * 80], 40, 80, signal.SIGINT)
 assert code_int == 0, f"expected 0, got {code_int}"
 PY
+EOF
+
+check 'encodes custom UR types with raw CBOR passthrough' 0 'UR:BYTES/HDEYMEJTSWHHYLKEPMYKHHTSYTSNOYOYAXAEDSUTTYDMMHHPKTPMSRJTGWDPFNSBOXGWLBAAWZUEFYWKDPLRSRJYNBVYGABWJLDAPFCSDWKBRKCH
+UR:CRYPTO-SEED/OYADGDADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOKNGEVDGE
+1 UR:CRYPTO-OUTPUT/1-5
+1 UR:CRYPTO-OUTPUT/6-5
+1
+1
+1
+1
+' 'Error: -t ur:... works only with -a ur
+' <<'EOF'
+printf '\130\062\221\156\306\134\367\174\255\365\134\327\371\315\241\241\003\000\046\335\324\056\220\133\167\255\303\156\117\055\074\313\244\117\177\004\362\336\104\364\055\204\303\164\240\341\111\023\157\045\260\030' | qr -a ur -t ur:bytes -r
+printf '\241\001\120\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002' | qr -a ur -t ur:crypto-seed -r
+head -c 200 /dev/zero | qr -a ur -t ur:crypto-output -v 5 -r -n 6 | cut -d / -f 1-2 | uniq -c | awk '{ print $1, $2 }' | sed -n '1p;6p'
+qr -a bbqr -t ur:crypto-seed -r hi; echo $?
+qr -a ur -t ur: -r hi 2> /dev/null; echo $?
+qr -a ur -t ur:1bad -r hi 2> /dev/null; echo $?
+qr -a ur -t ur:bad_type -r hi 2> /dev/null; echo $?
 EOF
 
 finish

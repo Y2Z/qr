@@ -32,7 +32,7 @@ or
     -p  force colorless output
     -u  add a UTF-8 BOM to the encoded data
     -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
-    -t  data type     [auto|psbt|tx|json|cbor|text|binary] (for -a)
+    -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
     -f  frame rate    [1-30] (frames per second, the default is 4)
     -n  number of frames to output (for -a)
     -r  print frame contents instead of QR codes (for -a)
@@ -125,7 +125,12 @@ so the animation never repeats: a scanner that misses some frames catches up
 from any later ones, instead of waiting for the whole loop to come around.
 
 PSBTs are sent as `crypto-psbt`, which is what most wallets expect.
-Everything else is sent as `bytes`.
+Everything else is sent as `bytes` (wrapped in a CBOR byte string).
+To send any other registry type (such as `crypto-output`, `crypto-hdkey`,
+`crypto-account`, or `crypto-seed`), pass `-t ur:<type>`; the input is then
+passed through directly as raw CBOR without adding a byte-string wrapper:
+
+    $ qr -a ur -t ur:crypto-output < descriptor.cbor
 
 Scan with: Sparrow Wallet, Keystone, Foundation Passport, SeedSigner,
 Blockstream Jade, Krux and other wallets listed by
