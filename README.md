@@ -22,23 +22,23 @@ or
     or:  cat FILE | qr [OPTIONS]
 
     Options:
-    -m  QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
-    -v  QR version    [1-40] (the default is 10 for -a)
-    -e  QR EC level   [lmqh] or [1-4]
-    -l  use two characters per block
-    -c  compact mode
-    -b  border width  [1-4] (the default is 1)
-    -i  invert colors
-    -p  force colorless output
-    -u  add a UTF-8 BOM to the encoded data
-    -U  signal UTF-8 via ECI 26 (without a BOM)
-    -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
-    -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
-    -f  frame rate    [1-30] (frames per second, the default is 4)
-    -n  number of frames to output (for -a)
-    -r  print frame contents instead of QR codes (for -a)
-    -h  print help info and exit
-    -V  print version info and exit
+    -m, --mode        QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
+    -v, --qr-version  QR version    [1-40] (the default is 10 for -a)
+    -e, --ec-level    QR EC level   [lmqh] or [1-4]
+    -l, --large       use two characters per block
+    -c, --compact     compact mode
+    -b, --border      border width  [1-4] (the default is 1)
+    -i, --invert      invert colors
+    -p, --plain       force colorless output
+    -u, --utf8-bom    add a UTF-8 BOM to the encoded data
+    -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)
+    -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
+    -t, --type        data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
+    -f, --fps         frame rate    [1-30] (frames per second, the default is 4)
+    -n, --frames      number of frames to output (for -a)
+    -r, --raw         print frame contents instead of QR codes (for -a)
+    -h, --help        print help info and exit
+    -V, --version     print version info and exit
 
 Setting the [`NO_COLOR`](https://no-color.org/) environment variable to any
 non-empty value has the same effect as `-p`.  If a scanner has trouble locking

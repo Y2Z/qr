@@ -29,7 +29,7 @@ before a
 that begins with a hyphen.
 .SH OPTIONS
 .TP
-.BI \-m " MODE"
+.BI \-m ", " \-\-mode " MODE"
 Encoding mode:
 .B n
 (numeric),
@@ -42,7 +42,7 @@ Encoding mode:
 Cannot be used with
 .BR \-a .
 .TP
-.BI \-v " VERSION"
+.BI \-v ", " \-\-qr\-version " VERSION"
 Minimum QR code version for static symbols, or exact version per frame for
 animated symbols
 .RB ( 1 \- 40 ;
@@ -51,7 +51,7 @@ defaults to
 with
 .BR \-a ).
 .TP
-.BI \-e " LEVEL"
+.BI \-e ", " \-\-ec\-level " LEVEL"
 Error correction level:
 .BR l / 1
 (~7%),
@@ -64,15 +64,15 @@ Error correction level:
 Default is
 .BR l .
 .TP
-.B \-l
+.BR \-l ", " \-\-large
 Large mode: use two characters per module horizontally and full blocks
 vertically.
 .TP
-.B \-c
+.BR \-c ", " \-\-compact
 Compact mode: pack 2\(mu2 modules per character cell using quadrant block
 glyphs.
 .TP
-.BI \-b " WIDTH"
+.BI \-b ", " \-\-border " WIDTH"
 Quiet-zone border width in modules
 .RB ( 1 \- 4 ;
 default is
@@ -82,28 +82,28 @@ Use
 for the full ISO/IEC 18004 four-module quiet zone if a scanner has difficulty
 locking on.
 .TP
-.B \-i
+.BR \-i ", " \-\-invert
 Invert dark and light modules.
 .TP
-.B \-p
+.BR \-p ", " \-\-plain
 Force plain (colorless) output without ANSI escape sequences.
 Also enabled automatically when stdout is not a terminal or
 .B NO_COLOR
 is set.
 .TP
-.B \-u
+.BR \-u ", " \-\-utf8\-bom
 Prepend a UTF-8 byte order mark (BOM) to the encoded payload if not already
 present.
 Cannot be used with
 .BR \-a .
 .TP
-.B \-U
+.BR \-U ", " \-\-utf8\-eci
 Prefix the QR bit stream with an ECI 000026 (UTF-8) header so scanners
 interpret the payload as UTF-8 without altering the decoded bytes with a BOM.
 Cannot be used with
 .BR \-a .
 .TP
-.BI \-a " FORMAT"
+.BI \-a ", " \-\-animate " FORMAT"
 Animate data using one of:
 .BR bbqr ,
 .BR bbqr-hex ,
@@ -114,7 +114,7 @@ Animate data using one of:
 or
 .BR txqr .
 .TP
-.BI \-t " TYPE"
+.BI \-t ", " \-\-type " TYPE"
 Data type for
 .BR \-a :
 .BR auto ,
@@ -135,25 +135,25 @@ or
 Default is
 .BR auto .
 .TP
-.BI \-f " FPS"
+.BI \-f ", " \-\-fps " FPS"
 Animation frame rate for
 .B \-a
 .RB ( 1 \- 30 ;
 default is
 .BR 4 ).
 .TP
-.BI \-n " COUNT"
+.BI \-n ", " \-\-frames " COUNT"
 Number of animation frames to emit before stopping (for
 .BR \-a ).
 .TP
-.B \-r
+.BR \-r ", " \-\-raw
 Print raw frame payloads instead of rendered QR codes (for
 .BR \-a ).
 .TP
-.B \-h
+.BR \-h ", " \-\-help
 Print usage help and exit.
 .TP
-.B \-V
+.BR \-V ", " \-\-version
 Print version information and exit.
 .SH ENVIRONMENT
 .TP

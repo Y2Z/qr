@@ -1060,24 +1060,24 @@ const char *help_msg =
     "  or:  cat FILE | qr [OPTIONS]" EOL
     EOL
     "Options:" EOL
-    "  -m  QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, "
-                                "k = Kanji)" EOL
-    "  -v  QR version    [1-40] (the default is 10 for -a)" EOL
-    "  -e  QR EC level   [lmqh] or [1-4]" EOL
-    "  -l  use two characters per block" EOL
-    "  -c  compact mode" EOL
-    "  -b  border width  [1-4] (the default is 1)" EOL
-    "  -i  invert colors" EOL
-    "  -p  force colorless output" EOL
-    "  -u  add a UTF-8 BOM to the encoded data" EOL
-    "  -U  signal UTF-8 via ECI 26 (without a BOM)" EOL
-    "  -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
-    "  -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)" EOL
-    "  -f  frame rate    [1-30] (frames per second, the default is 4)" EOL
-    "  -n  number of frames to output (for -a)" EOL
-    "  -r  print frame contents instead of QR codes (for -a)" EOL
-    "  -h  print help info and exit" EOL
-    "  -V  print version info and exit" EOL
+    "  -m, --mode        QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, "
+                                      "k = Kanji)" EOL
+    "  -v, --qr-version  QR version    [1-40] (the default is 10 for -a)" EOL
+    "  -e, --ec-level    QR EC level   [lmqh] or [1-4]" EOL
+    "  -l, --large       use two characters per block" EOL
+    "  -c, --compact     compact mode" EOL
+    "  -b, --border      border width  [1-4] (the default is 1)" EOL
+    "  -i, --invert      invert colors" EOL
+    "  -p, --plain       force colorless output" EOL
+    "  -u, --utf8-bom    add a UTF-8 BOM to the encoded data" EOL
+    "  -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)" EOL
+    "  -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
+    "  -t, --type        data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)" EOL
+    "  -f, --fps         frame rate    [1-30] (frames per second, the default is 4)" EOL
+    "  -n, --frames      number of frames to output (for -a)" EOL
+    "  -r, --raw         print frame contents instead of QR codes (for -a)" EOL
+    "  -h, --help        print help info and exit" EOL
+    "  -V, --version     print version info and exit" EOL
 ;
 
 void print_help_msg(void)
@@ -2868,15 +2868,139 @@ fail:
 }
 
 /*****************************************************************************/
-/* Platform specifics                                                        */
+/* Command-line option parser (short and GNU-style long options)             */
 /*****************************************************************************/
 
-/* GNU and MinGW getopt() reorder arguments, unless told not to with a '+' */
-#if defined(_WIN32) || defined(__GLIBC__)
-#define GETOPT_PREFIX "+"
-#else
-#define GETOPT_PREFIX ""
-#endif
+typedef struct {
+    char short_opt;
+    const char *long_opt;
+    bool has_arg;
+} OptionSpec;
+
+static const OptionSpec option_specs[] = {
+    { 'm', "mode",       true  },
+    { 'v', "qr-version", true  },
+    { 'e', "ec-level",   true  },
+    { 'l', "large",      false },
+    { 'c', "compact",    false },
+    { 'b', "border",     true  },
+    { 'i', "invert",     false },
+    { 'p', "plain",      false },
+    { 'u', "utf8-bom",   false },
+    { 'U', "utf8-eci",   false },
+    { 'a', "animate",    true  },
+    { 't', "type",       true  },
+    { 'f', "fps",        true  },
+    { 'n', "frames",     true  },
+    { 'r', "raw",        false },
+    { 'h', "help",       false },
+    { 'V', "version",    false },
+};
+
+typedef struct {
+    int index;         /* Next argv index to inspect */
+    const char *group; /* Next char in a short-option bundle (e.g. -lci) */
+    bool ended;        /* True once "--" has been seen */
+} OptParser;
+
+/*
+ * Parse the next short option, long option, or positional argument without
+ * permuting argv.  Returns the short option character, 0 for a positional
+ * argument (stored in *arg), -1 when done, or '?' on an option error.
+ */
+static int next_option(OptParser *p, const int argc, char **argv,
+                       const char **arg)
+{
+    const size_t spec_count = sizeof(option_specs) / sizeof(option_specs[0]);
+    size_t i;
+
+    *arg = NULL;
+    for (;;) {
+        if (p->group != NULL && *p->group != '\0') {
+            const char ch = *p->group++;
+
+            for (i = 0; i < spec_count; i++) {
+                if (option_specs[i].short_opt == ch) {
+                    if (option_specs[i].has_arg) {
+                        if (*p->group != '\0') {
+                            *arg = p->group;
+                            p->group = NULL;
+                        } else if (p->index < argc) {
+                            *arg = argv[p->index++];
+                            p->group = NULL;
+                        } else {
+                            fprintf(stderr,
+                                    "Error: option '-%c' requires an argument" EOL,
+                                    ch);
+                            return '?';
+                        }
+                    } else if (*p->group == '\0') {
+                        p->group = NULL;
+                    }
+                    return ch;
+                }
+            }
+            fprintf(stderr, "Error: unknown option '-%c'" EOL, ch);
+            return '?';
+        }
+
+        if (p->index >= argc) {
+            return -1;
+        }
+        if (p->ended) {
+            *arg = argv[p->index++];
+            return 0;
+        }
+        if (strcmp(argv[p->index], "--") == 0) {
+            p->ended = true;
+            p->index++;
+            continue;
+        }
+        if (argv[p->index][0] == '-' && argv[p->index][1] == '-') {
+            const char *name = argv[p->index++] + 2;
+            const char *eq = strchr(name, '=');
+            const size_t name_len = eq != NULL ? (size_t)(eq - name)
+                                               : strlen(name);
+
+            for (i = 0; i < spec_count; i++) {
+                if (strlen(option_specs[i].long_opt) == name_len &&
+                    memcmp(option_specs[i].long_opt, name, name_len) == 0) {
+                    if (option_specs[i].has_arg) {
+                        if (eq != NULL) {
+                            *arg = eq + 1;
+                        } else if (p->index < argc) {
+                            *arg = argv[p->index++];
+                        } else {
+                            fprintf(stderr,
+                                    "Error: option '--%s' requires an argument" EOL,
+                                    option_specs[i].long_opt);
+                            return '?';
+                        }
+                    } else if (eq != NULL) {
+                        fprintf(stderr,
+                                "Error: option '--%s' does not take an argument" EOL,
+                                option_specs[i].long_opt);
+                        return '?';
+                    }
+                    return option_specs[i].short_opt;
+                }
+            }
+            fprintf(stderr, "Error: unknown option '--%.*s'" EOL,
+                    (int)name_len, name);
+            return '?';
+        }
+        if (argv[p->index][0] == '-' && argv[p->index][1] != '\0') {
+            p->group = argv[p->index++] + 1;
+            continue;
+        }
+        *arg = argv[p->index++];
+        return 0;
+    }
+}
+
+/*****************************************************************************/
+/* Platform specifics                                                        */
+/*****************************************************************************/
 
 #ifdef _WIN32
 static UINT saved_output_cp = 0;
@@ -3394,21 +3518,12 @@ int main(int argc, char *argv[])
     bool type_set = false;
     bool fps_set = false;
     bool version_set = false;
-    bool end_of_options = false;
+    OptParser parser = { 1, NULL, false };
+    const char *optval = NULL;
 
     /* Parse CLI arguments (options may come before or after STRING) */
-    while (optind < argc) {
-        const int prev_optind = optind;
-
-        if (end_of_options ||
-            (c = getopt(argc, argv, GETOPT_PREFIX "m:v:e:lcb:ipuUa:t:f:n:rhV")) == -1) {
-            if (!end_of_options && optind > prev_optind &&
-                strcmp(argv[optind - 1], "--") == 0) {
-                end_of_options = true;
-            }
-            if (optind >= argc) {
-                break;
-            }
+    while ((c = next_option(&parser, argc, argv, &optval)) != -1) {
+        if (c == 0) {
             if (str != NULL) {
                 print_error("too many arguments");
                 fprintf(stderr, EOL "%s" EOL, help_msg);
@@ -3417,22 +3532,21 @@ int main(int argc, char *argv[])
             }
             /* Take the data out of argv, which also removes it from the
                list of running processes (on Linux and BSD) */
-            str_size = strlen(argv[optind]);
+            str_size = strlen(optval);
             if ((input_buf = malloc(str_size + 1)) == NULL) {
                 print_error("out of memory");
                 ret = 1;
                 goto exit;
             }
-            memcpy(input_buf, argv[optind], str_size + 1);
-            wipe(argv[optind], str_size);
+            memcpy(input_buf, optval, str_size + 1);
+            wipe(argv[parser.index - 1], str_size);
             str = input_buf;
-            optind++;
             continue;
         }
 
         switch (c) {
             case 'm':
-                options.encode_mode = get_qr_encode_mode(optarg);
+                options.encode_mode = get_qr_encode_mode(optval);
                 if (options.encode_mode == QR_MODE_NUL) {
                     goto invalid_options;
                 }
@@ -3440,14 +3554,14 @@ int main(int argc, char *argv[])
                 break;
 
             case 'v':
-                if (!parse_int(optarg, 1, QRSPEC_VERSION_MAX, &options.version)) {
+                if (!parse_int(optval, 1, QRSPEC_VERSION_MAX, &options.version)) {
                     goto invalid_options;
                 }
                 version_set = true;
                 break;
 
             case 'e':
-                if ((c = get_qr_ec_level(optarg)) < 0) {
+                if ((c = get_qr_ec_level(optval)) < 0) {
                     goto invalid_options;
                 }
                 options.ec_level = (QRecLevel)c;
@@ -3462,7 +3576,7 @@ int main(int argc, char *argv[])
                 break;
 
             case 'b':
-                if (!parse_int(optarg, 1, 4, &options.border)) {
+                if (!parse_int(optval, 1, 4, &options.border)) {
                     goto invalid_options;
                 }
                 break;
@@ -3484,16 +3598,16 @@ int main(int argc, char *argv[])
                 break;
 
             case 'a':
-                if ((options.format = get_format(optarg)) == FORMAT_NONE) {
+                if ((options.format = get_format(optval)) == FORMAT_NONE) {
                     goto invalid_options;
                 }
                 break;
 
             case 't':
-                if ((c = get_data_type(optarg)) >= 0) {
+                if ((c = get_data_type(optval)) >= 0) {
                     options.data_type = c;
                     options.ur_type[0] = '\0';
-                } else if (parse_ur_type(optarg, options.ur_type)) {
+                } else if (parse_ur_type(optval, options.ur_type)) {
                     options.data_type = TYPE_CBOR;
                 } else {
                     goto invalid_options;
@@ -3502,14 +3616,14 @@ int main(int argc, char *argv[])
                 break;
 
             case 'f':
-                if (!parse_int(optarg, 1, 30, &options.fps)) {
+                if (!parse_int(optval, 1, 30, &options.fps)) {
                     goto invalid_options;
                 }
                 fps_set = true;
                 break;
 
             case 'n':
-                if (!parse_int(optarg, 1, 1000000, &options.frames)) {
+                if (!parse_int(optval, 1, 1000000, &options.frames)) {
                     goto invalid_options;
                 }
                 break;

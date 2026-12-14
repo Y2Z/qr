@@ -244,23 +244,23 @@ HELP='Usage: qr [OPTIONS] STRING
   or:  cat FILE | qr [OPTIONS]
 
 Options:
-  -m  QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
-  -v  QR version    [1-40] (the default is 10 for -a)
-  -e  QR EC level   [lmqh] or [1-4]
-  -l  use two characters per block
-  -c  compact mode
-  -b  border width  [1-4] (the default is 1)
-  -i  invert colors
-  -p  force colorless output
-  -u  add a UTF-8 BOM to the encoded data
-  -U  signal UTF-8 via ECI 26 (without a BOM)
-  -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
-  -t  data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
-  -f  frame rate    [1-30] (frames per second, the default is 4)
-  -n  number of frames to output (for -a)
-  -r  print frame contents instead of QR codes (for -a)
-  -h  print help info and exit
-  -V  print version info and exit'
+  -m, --mode        QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
+  -v, --qr-version  QR version    [1-40] (the default is 10 for -a)
+  -e, --ec-level    QR EC level   [lmqh] or [1-4]
+  -l, --large       use two characters per block
+  -c, --compact     compact mode
+  -b, --border      border width  [1-4] (the default is 1)
+  -i, --invert      invert colors
+  -p, --plain       force colorless output
+  -u, --utf8-bom    add a UTF-8 BOM to the encoded data
+  -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)
+  -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
+  -t, --type        data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
+  -f, --fps         frame rate    [1-30] (frames per second, the default is 4)
+  -n, --frames      number of frames to output (for -a)
+  -r, --raw         print frame contents instead of QR codes (for -a)
+  -h, --help        print help info and exit
+  -V, --version     print version info and exit'
 
 ###############################################################################
 # Command line and rendering
@@ -925,6 +925,25 @@ qr -p -l -b 4 -U Hello | scan 0 -Sbinary > decoded
 printf 'Hello' | cmp - decoded
 qr -p -l -b 4 -U "$INPUT" | scan 0 --raw | tr -d '\r' > decoded_utf8
 printf '%s\n' "$INPUT" | cmp - decoded_utf8
+EOF
+
+check 'supports GNU-style long options and =value syntax' 0 'B$HU010068656C6C6F
+B$HU010068656C6C6F
+1
+1
+1
+' 'Error: unknown option '\''--bogus'\''
+Error: option '\''--border'\'' requires an argument
+Error: option '\''--plain'\'' does not take an argument
+' <<'EOF'
+test "$(qr --help)" = "$(qr -h)"
+test "$(qr --version)" = "$(qr -V)"
+test "$(qr --plain --large --compact --invert --border=4 --qr-version=3 --ec-level h --utf8-eci foo)" = "$(qr -plci -b 4 -v 3 -e h -U foo)"
+test "$(qr foo --plain --utf8-bom --mode=8)" = "$(qr -p -u -m 8 foo)"
+printf 'hello' | qr --animate=bbqr-hex --type=text --frames=2 --fps 10 --raw
+qr --bogus foo; echo $?
+qr --border; echo $?
+qr --plain=1 foo; echo $?
 EOF
 
 finish
