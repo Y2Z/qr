@@ -24,10 +24,18 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/types.h>
 #endif
 #ifdef __linux__
 #include <sys/prctl.h>
+#endif
+#ifdef __APPLE__
+#include <sys/ptrace.h>
+#endif
+#ifdef __FreeBSD__
+#include <sys/procctl.h>
 #endif
 
 /*****************************************************************************/
@@ -2928,16 +2936,41 @@ static void catch_signals(void)
 #endif
 }
 
-/* Keep the data out of core dumps, and (on Linux) out of reach of debuggers */
+/* Keep the data out of core dumps and out of reach of debuggers */
 static void protect_process(void)
 {
-#ifndef _WIN32
+#ifdef _WIN32
+    SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+#else
     const struct rlimit no_core = { 0, 0 };
 
     setrlimit(RLIMIT_CORE, &no_core);
 #endif
 #ifdef __linux__
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+#if defined(__APPLE__) && defined(PT_DENY_ATTACH)
+    ptrace(PT_DENY_ATTACH, 0, 0, 0);
+#endif
+#if defined(__FreeBSD__) && defined(PROC_TRACE_CTL) && \
+    defined(PROC_TRACE_CTL_DISABLE)
+    {
+        int disable = PROC_TRACE_CTL_DISABLE;
+        procctl(P_PID, 0, PROC_TRACE_CTL, &disable);
+    }
+#endif
+}
+
+/* Best-effort lock of a small secret buffer in RAM to keep it out of swap */
+static void lock_memory(const void *ptr, const size_t size)
+{
+    if (ptr == NULL || size == 0 || size > 64 * 1024) {
+        return;
+    }
+#ifdef _WIN32
+    VirtualLock((LPVOID)ptr, size);
+#else
+    (void)mlock(ptr, size);
 #endif
 }
 
@@ -3299,6 +3332,7 @@ int main(int argc, char *argv[])
         ret = 1;
         goto exit;
     }
+    lock_memory(input_buf, str_size);
 
     /* Enforce colorless output mode for non-terminal environments */
     if (!terminal) {
@@ -3317,6 +3351,9 @@ int main(int argc, char *argv[])
         DataType type = (DataType)options.data_type;
         Buffer data = { NULL, 0, 0 };
         bool ok = prepare_data(&data, &type, str, str_size);
+        if (ok) {
+            lock_memory(data.data, data.size);
+        }
 
         if (ok && options.format == FORMAT_UR) {
             ok = ur_split(&anim, type, data.data, data.size, options.ec_level);

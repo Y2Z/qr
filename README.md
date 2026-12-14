@@ -166,15 +166,20 @@ sure that what it was given doesn't stay behind in memory:
    memory too.
  - The data never goes through the C library's I/O buffers.
  - When the data is given as an argument, it's erased from the command line,
-   so it doesn't show up in the list of running processes.
- - Core dumps are disabled, and on Linux other processes can't attach to `qr`.
+   so it doesn't show up in the list of running processes on Linux and FreeBSD
+   (note: macOS caches arguments in the kernel, and a fast race before startup
+   can still observe arguments).
+ - Core dumps are disabled, small secret buffers are locked in RAM on a
+   best-effort basis (`mlock` / `VirtualLock`), and other processes can't
+   attach a debugger to `qr` on Linux, macOS, or FreeBSD.
  - Ctrl+C (and termination, hangup or a closed pipe) still wipes everything
    on the way out, and animations are erased from the screen when they stop.
 
 Some things are beyond its reach:
 
  - Nothing can be cleaned up after `kill -9`, a crash or a power loss, and
-   memory may have been written to swap or a hibernation file meanwhile.
+   buffers larger than the OS lock limit (or memory during hibernation) may
+   still be written to disk.
  - Your shell may keep arguments in its history: pass secrets through STDIN
    instead, e.g. `qr < secret.txt`.
  - Static QR Codes stay on the screen and in the terminal's scrollback until
