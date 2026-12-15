@@ -22,22 +22,27 @@ or
     or:  cat FILE | qr [OPTIONS]
 
     Options:
-    -m  QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
-    -v  QR version    [1-40] (the default is 10 for -a)
-    -e  QR EC level   [lmqh] or [1-4]
-    -l  use two characters per block
-    -c  compact mode
-    -b  border width  [1-4] (the default is 1)
-    -i  invert colors
-    -p  force colorless output
-    -u  add a UTF-8 BOM to the encoded data
-    -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
-    -t  data type     [auto|psbt|tx|json|cbor|text|binary] (for -a)
-    -f  frame rate    [1-30] (frames per second, the default is 4)
-    -n  number of frames to output (for -a)
-    -r  print frame contents instead of QR codes (for -a)
-    -h  print help info and exit
-    -V  print version info and exit
+    -m, --mode        QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
+    -v, --qr-version  QR version    [1-40] (the default is 10 for -a)
+    -e, --ec-level    QR EC level   [lmqh] or [1-4]
+    -l, --large       use two characters per block
+    -c, --compact     compact mode
+    -b, --border      border width  [1-4] (the default is 1)
+    -i, --invert      invert colors
+    -p, --plain       force colorless output
+    -u, --utf8-bom    add a UTF-8 BOM to the encoded data
+    -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)
+    -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
+    -t, --type        data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
+    -f, --fps         frame rate    [1-30] (frames per second, the default is 4)
+    -n, --frames      number of frames to output (for -a)
+    -r, --raw         print frame contents instead of QR codes (for -a)
+    -h, --help        print help info and exit
+    -V, --version     print version info and exit
+
+Setting the [`NO_COLOR`](https://no-color.org/) environment variable to any
+non-empty value has the same effect as `-p`.  If a scanner has trouble locking
+onto a code, try `-b 4` for the full ISO/IEC 18004 four-module quiet zone.
 
 
 ## Animated QR Codes
@@ -121,7 +126,12 @@ so the animation never repeats: a scanner that misses some frames catches up
 from any later ones, instead of waiting for the whole loop to come around.
 
 PSBTs are sent as `crypto-psbt`, which is what most wallets expect.
-Everything else is sent as `bytes`.
+Everything else is sent as `bytes` (wrapped in a CBOR byte string).
+To send any other registry type (such as `crypto-output`, `crypto-hdkey`,
+`crypto-account`, or `crypto-seed`), pass `-t ur:<type>`; the input is then
+passed through directly as raw CBOR without adding a byte-string wrapper:
+
+    $ qr -a ur -t ur:crypto-output < descriptor.cbor
 
 Scan with: Sparrow Wallet, Keystone, Foundation Passport, SeedSigner,
 Blockstream Jade, Krux and other wallets listed by
@@ -166,15 +176,20 @@ sure that what it was given doesn't stay behind in memory:
    memory too.
  - The data never goes through the C library's I/O buffers.
  - When the data is given as an argument, it's erased from the command line,
-   so it doesn't show up in the list of running processes.
- - Core dumps are disabled, and on Linux other processes can't attach to `qr`.
+   so it doesn't show up in the list of running processes on Linux and FreeBSD
+   (note: macOS caches arguments in the kernel, and a fast race before startup
+   can still observe arguments).
+ - Core dumps are disabled, small secret buffers are locked in RAM on a
+   best-effort basis (`mlock` / `VirtualLock`), and other processes can't
+   attach a debugger to `qr` on Linux, macOS, or FreeBSD.
  - Ctrl+C (and termination, hangup or a closed pipe) still wipes everything
    on the way out, and animations are erased from the screen when they stop.
 
 Some things are beyond its reach:
 
  - Nothing can be cleaned up after `kill -9`, a crash or a power loss, and
-   memory may have been written to swap or a hibernation file meanwhile.
+   buffers larger than the OS lock limit (or memory during hibernation) may
+   still be written to disk.
  - Your shell may keep arguments in its history: pass secrets through STDIN
    instead, e.g. `qr < secret.txt`.
  - Static QR Codes stay on the screen and in the terminal's scrollback until
@@ -195,7 +210,10 @@ binaries:
 
  - `qr-linux-x86_64.tar.gz` and `qr-linux-arm64.tar.gz` for Linux, each
    containing a statically linked `qr` that runs on any distribution
+ - `qr-macos-arm64.tar.gz` for Apple Silicon macOS (links only system libraries)
  - `qr.exe` for Windows (x86_64)
+ - `SHA256SUMS.txt` with SHA-256 checksums for all release artifacts (along
+   with GitHub build provenance attestations)
 
 They have [zlib](https://zlib.net) built in.
 

@@ -6,6 +6,7 @@
  *
  */
 
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -23,10 +24,19 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/types.h>
 #endif
 #ifdef __linux__
 #include <sys/prctl.h>
+#endif
+#ifdef __APPLE__
+#include <sys/ptrace.h>
+#endif
+#ifdef __FreeBSD__
+#include <sys/procctl.h>
 #endif
 
 /*****************************************************************************/
@@ -51,12 +61,14 @@ static void wipe(void *ptr, const size_t size)
     }
 }
 
-/* Placed in front of every allocation; the union keeps the data aligned */
+/* Placed in front of every allocation; the union keeps the data aligned
+   to at least 16 bytes even where long double is 8 bytes (e.g. arm64 macOS) */
 typedef union {
     size_t size;
     long double align_ld;
     long long align_ll;
     void *align_ptr;
+    unsigned char align_16[16];
 } WipeHeader;
 
 static void *wipe_malloc(const size_t size)
@@ -132,13 +144,35 @@ static const char *const glyphs[16] = {
     "▗", "▚", "▐", "▜", "▄", "▙", "▟", "█",
 };
 
-/* ANSI terminal colors */
-#define FG_WH     "\x1b[37m"
+/* ANSI terminal color reset codes */
 #define FG_DF     "\x1b[39m"
-#define BG_BK     "\x1b[40m"
 #define BG_DF     "\x1b[49m"
-#define BGBK_FGWH BG_BK FG_WH
 #define BGDF_FGDF BG_DF FG_DF
+
+/* High-contrast black-bg / white-fg sequence that resists 16-color themes */
+static const char *terminal_color_seq(void)
+{
+    const char *colorterm = getenv("COLORTERM");
+    const char *term = getenv("TERM");
+
+    if (colorterm != NULL && (strcmp(colorterm, "truecolor") == 0 ||
+                              strcmp(colorterm, "24bit") == 0)) {
+        return "\x1b[48;2;0;0;0m\x1b[38;2;255;255;255m";
+    }
+#ifdef _WIN32
+    (void)term;
+    return "\x1b[48;5;16m\x1b[38;5;231m";
+#else
+    if (term != NULL &&
+        (strstr(term, "256color") != NULL || strstr(term, "xterm") != NULL ||
+         strstr(term, "screen") != NULL || strstr(term, "tmux") != NULL ||
+         strstr(term, "alacritty") != NULL || strstr(term, "kitty") != NULL ||
+         strstr(term, "foot") != NULL || strstr(term, "ghostty") != NULL)) {
+        return "\x1b[48;5;16m\x1b[38;5;231m";
+    }
+    return "\x1b[40m\x1b[97m";
+#endif
+}
 
 /* Newline character(s) */
 #define EOL "\n"
@@ -148,6 +182,7 @@ static const char *const glyphs[16] = {
 /*****************************************************************************/
 
 #define QRSPEC_VERSION_MAX 40
+#define QRSPEC_MAX_BYTES   7089  /* Max input bytes any QR code can hold */
 
 /* Ways of encoding data */
 typedef enum {
@@ -495,16 +530,13 @@ static unsigned char gf_mul(unsigned char x, unsigned char y)
     return z;
 }
 
-/* Reed-Solomon error correction codewords of a block */
-static void reed_solomon(const unsigned char *data, const int size,
-                         const int degree, unsigned char *ecc)
+/* Product of (x - 2^i) for i < degree, leading term omitted */
+static void rs_generator(const int degree, unsigned char *generator)
 {
-    unsigned char generator[30];
     unsigned char root = 1;
     int i, j;
 
-    /* Product of (x - 2^i) for i < degree, leading term omitted */
-    memset(generator, 0, sizeof(generator));
+    memset(generator, 0, (size_t)degree);
     generator[degree - 1] = 1;
     for (i = 0; i < degree; i++) {
         for (j = 0; j < degree; j++) {
@@ -515,6 +547,14 @@ static void reed_solomon(const unsigned char *data, const int size,
         }
         root = gf_mul(root, 0x02);
     }
+}
+
+/* Reed-Solomon error correction codewords of a block */
+static void reed_solomon(const unsigned char *data, const int size,
+                         const unsigned char *generator, const int degree,
+                         unsigned char *ecc)
+{
+    int i, j;
 
     /* Remainder of the division by the generator */
     memset(ecc, 0, (size_t)degree);
@@ -541,13 +581,15 @@ static void interleave(const unsigned char *data, const int version,
     const int short_blocks = blocks - raw % blocks;
     const int short_data = raw / blocks - ecc_len;
     const int data_len = data_codewords(version, level);
+    unsigned char generator[30];
     unsigned char ecc[30];
     int b, j, k;
 
+    rs_generator(ecc_len, generator);
     for (b = 0; b < blocks; b++) {
         const int len = short_data + (b < short_blocks ? 0 : 1);
 
-        reed_solomon(data, len, ecc_len, ecc);
+        reed_solomon(data, len, generator, ecc_len, ecc);
         for (j = 0, k = b; j < len; j++, k += blocks) {
             if (j == short_data) {
                 k -= short_blocks;  /* Only long blocks have this byte */
@@ -559,7 +601,7 @@ static void interleave(const unsigned char *data, const int version,
         }
         data += len;
     }
-    memset(ecc, 0, sizeof(ecc));
+    wipe(ecc, sizeof(ecc));
 }
 
 /* Symbol being drawn: modules, plus which ones belong to patterns */
@@ -833,7 +875,7 @@ static long penalty(const Matrix *m)
 /* Draw the symbol for the given segments; mask -1 picks the best one */
 static QRcode *draw_symbol(const unsigned char *data, const Segment *segments,
                            const size_t count, const int version,
-                           const QRecLevel level, int mask)
+                           const QRecLevel level, int mask, const bool eci)
 {
     const int capacity = data_codewords(version, level);
     const int raw = raw_modules(version) / 8;
@@ -852,6 +894,12 @@ static QRcode *draw_symbol(const unsigned char *data, const Segment *segments,
         free(code);
         code = NULL;
         goto done;
+    }
+
+    /* Optional ECI 000026 (UTF-8) header: 4-bit mode 0111 + 8-bit number 26 */
+    if (eci) {
+        put_bits(stream, &pos, 7, 4);
+        put_bits(stream, &pos, 26, 8);
     }
 
     /* Data bits, terminator, padding to a byte, then pad codewords */
@@ -906,7 +954,7 @@ done:
 static QRcode *qr_encode(const unsigned char *data, const size_t size,
                          const int version, const QRecLevel level,
                          const QRencodeMode mode, const bool mixed,
-                         const int mask, const char **error)
+                         const int mask, const bool eci, const char **error)
 {
     static const char *const unfit[] = {
         "input can't be encoded in numeric mode (-m n)",
@@ -932,9 +980,16 @@ static QRcode *qr_encode(const unsigned char *data, const size_t size,
         }
     }
 
+    if (size > QRSPEC_MAX_BYTES) {
+        if (error != NULL) {
+            *error = reason;
+        }
+        return NULL;
+    }
+
     for (v = version > 0 ? version : 1; v <= QRSPEC_VERSION_MAX; v++) {
         const int g = v <= 9 ? 0 : v <= 26 ? 1 : 2;
-        size_t bits = 0;
+        size_t bits = eci ? 12 : 0;
 
         /* The best split depends on the character count lengths */
         if (mixed && g != group) {
@@ -956,7 +1011,7 @@ static QRcode *qr_encode(const unsigned char *data, const size_t size,
         }
         if (bits <= (size_t)data_codewords(v, level) * 8) {
             code = draw_symbol(data, mixed ? segments : &single,
-                               mixed ? count : 1, v, level, mask);
+                               mixed ? count : 1, v, level, mask, eci);
             reason = "out of memory";
             break;
         }
@@ -987,8 +1042,10 @@ typedef struct {
     bool  invert;
     bool  plain;
     bool  unicode;
+    bool  eci;         /* Prefix with ECI 000026 (UTF-8) header */
     int   format;      /* Format (animated QR codes) */
     int   data_type;   /* DataType (animated QR codes) */
+    char  ur_type[64]; /* Custom UR type (empty = default BYTES / CRYPTO-PSBT) */
     int   fps;
     int   frames;      /* Number of frames to output, 0 = default */
     bool  raw;
@@ -1003,23 +1060,24 @@ const char *help_msg =
     "  or:  cat FILE | qr [OPTIONS]" EOL
     EOL
     "Options:" EOL
-    "  -m  QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, "
-                                "k = Kanji)" EOL
-    "  -v  QR version    [1-40] (the default is 10 for -a)" EOL
-    "  -e  QR EC level   [lmqh] or [1-4]" EOL
-    "  -l  use two characters per block" EOL
-    "  -c  compact mode" EOL
-    "  -b  border width  [1-4] (the default is 1)" EOL
-    "  -i  invert colors" EOL
-    "  -p  force colorless output" EOL
-    "  -u  add a UTF-8 BOM to the encoded data" EOL
-    "  -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
-    "  -t  data type     [auto|psbt|tx|json|cbor|text|binary] (for -a)" EOL
-    "  -f  frame rate    [1-30] (frames per second, the default is 4)" EOL
-    "  -n  number of frames to output (for -a)" EOL
-    "  -r  print frame contents instead of QR codes (for -a)" EOL
-    "  -h  print help info and exit" EOL
-    "  -V  print version info and exit" EOL
+    "  -m, --mode        QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, "
+                                      "k = Kanji)" EOL
+    "  -v, --qr-version  QR version    [1-40] (the default is 10 for -a)" EOL
+    "  -e, --ec-level    QR EC level   [lmqh] or [1-4]" EOL
+    "  -l, --large       use two characters per block" EOL
+    "  -c, --compact     compact mode" EOL
+    "  -b, --border      border width  [1-4] (the default is 1)" EOL
+    "  -i, --invert      invert colors" EOL
+    "  -p, --plain       force colorless output" EOL
+    "  -u, --utf8-bom    add a UTF-8 BOM to the encoded data" EOL
+    "  -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)" EOL
+    "  -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
+    "  -t, --type        data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)" EOL
+    "  -f, --fps         frame rate    [1-30] (frames per second, the default is 4)" EOL
+    "  -n, --frames      number of frames to output (for -a)" EOL
+    "  -r, --raw         print frame contents instead of QR codes (for -a)" EOL
+    "  -h, --help        print help info and exit" EOL
+    "  -V, --version     print version info and exit" EOL
 ;
 
 void print_help_msg(void)
@@ -1057,6 +1115,10 @@ char *read_stream(FILE *stream, size_t *size)
         length += n;
 
         if (length == capacity - 1) {
+            if (capacity > SIZE_MAX / 2) {
+                free(buffer);
+                return NULL;
+            }
             capacity *= 2;
             if ((tmp = realloc(buffer, capacity)) == NULL) {
                 free(buffer);
@@ -1157,6 +1219,7 @@ int render_qr(Buffer *out, const QRcode *code, const int border,
     const int size = code->width + border * 2;
     const int cols = (size * module_w + 1) / 2;
     const int rows = (size * module_h + 1) / 2;
+    const char *const color_on = paint ? terminal_color_seq() : NULL;
     int cx, cy, q;
     bool ok = true;
 
@@ -1164,7 +1227,7 @@ int render_qr(Buffer *out, const QRcode *code, const int border,
         bool reset_bg = false;
 
         if (paint) {
-            ok = ok && buffer_puts(out, BGBK_FGWH);
+            ok = ok && buffer_puts(out, color_on);
         }
 
         for (cx = 0; cx < cols; cx++) {
@@ -1266,19 +1329,20 @@ QRcode *encode_as(const char *str, const size_t size, const int version,
                   const QRecLevel level, const QRencodeMode mode)
 {
     return qr_encode((const unsigned char *)str, size, version, level, mode,
-                     false, -1, NULL);
+                     false, -1, false, NULL);
 }
 
 /*
- * Encode the input as the best mix of modes, unless one is forced (-m).
+ * Encode the input as the best mix of modes (with Kanji allowed for -m k),
+ * or as a single segment when numeric (-m n) or alphanumeric (-m a) is forced.
  * On failure, *error tells why.
  */
 QRcode *encode(const char *str, const size_t size, const int version,
                const QRecLevel level, const QRencodeMode mode,
-               const char **error)
+               const bool eci, const char **error)
 {
     return qr_encode((const unsigned char *)str, size, version, level, mode,
-                     mode == QR_MODE_8 || mode == QR_MODE_KANJI, -1, error);
+                     mode == QR_MODE_8 || mode == QR_MODE_KANJI, -1, eci, error);
 }
 
 /*****************************************************************************/
@@ -1354,14 +1418,53 @@ int get_data_type(const char *name)
     return -1;
 }
 
+/* Parse a custom UR type ("ur:TYPE") per BCR-2020-005 and uppercase it */
+static bool parse_ur_type(const char *arg, char out[64])
+{
+    const char *p;
+    size_t len = 0;
+
+    if ((arg[0] != 'u' && arg[0] != 'U') ||
+        (arg[1] != 'r' && arg[1] != 'R') || arg[2] != ':') {
+        return false;
+    }
+    p = arg + 3;
+    if (!((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'))) {
+        return false;
+    }
+    for (; p[len] != '\0'; len++) {
+        const char c = p[len];
+        if (len >= 63) {
+            return false;
+        }
+        if (c >= 'a' && c <= 'z') {
+            out[len] = (char)(c - 'a' + 'A');
+        } else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+            out[len] = c;
+        } else {
+            return false;
+        }
+    }
+    out[len] = '\0';
+    return true;
+}
+
 bool buffer_append(Buffer *buf, const void *data, const size_t size)
 {
+    if (size > SIZE_MAX - buf->size - 1) {
+        return false;
+    }
     /* Grow geometrically: every reallocation copies (and wipes) it all */
     if (buf->size + size + 1 > buf->capacity) {
+        const size_t needed = buf->size + size + 1;
         size_t capacity = buf->capacity > 0 ? buf->capacity : 64;
         unsigned char *tmp;
 
-        while (capacity < buf->size + size + 1) {
+        while (capacity < needed) {
+            if (capacity > SIZE_MAX / 2) {
+                capacity = needed;
+                break;
+            }
             capacity *= 2;
         }
         if ((tmp = realloc(buf->data, capacity)) == NULL) {
@@ -1370,7 +1473,9 @@ bool buffer_append(Buffer *buf, const void *data, const size_t size)
         buf->data = tmp;
         buf->capacity = capacity;
     }
-    memcpy(buf->data + buf->size, data, size);
+    if (size > 0) {
+        memcpy(buf->data + buf->size, data, size);
+    }
     buf->size += size;
     buf->data[buf->size] = '\0';
     return true;
@@ -1562,6 +1667,8 @@ bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
 {
     z_stream z;
     unsigned char chunk[4096];
+    const unsigned char *in = data;
+    size_t remaining = size;
     int status;
     bool ok = false;
 
@@ -1572,12 +1679,17 @@ bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
                      Z_DEFAULT_STRATEGY) != Z_OK) {
         return false;
     }
-    z.next_in = (unsigned char *)data;
-    z.avail_in = (uInt)size;
     do {
+        if (z.avail_in == 0 && remaining > 0) {
+            const uInt step = remaining > UINT_MAX ? UINT_MAX : (uInt)remaining;
+            z.next_in = (unsigned char *)in;
+            z.avail_in = step;
+            in += step;
+            remaining -= step;
+        }
         z.next_out = chunk;
         z.avail_out = sizeof(chunk);
-        status = deflate(&z, Z_FINISH);
+        status = deflate(&z, remaining == 0 ? Z_FINISH : Z_NO_FLUSH);
         if (status == Z_STREAM_ERROR ||
             !buffer_append(out, chunk, sizeof(chunk) - z.avail_out)) {
             goto done;
@@ -1595,24 +1707,40 @@ done:
 /* Input data                                                                */
 /*****************************************************************************/
 
-/* Valid UTF-8 without NUL bytes */
+/* Valid RFC 3629 UTF-8 without NUL bytes */
 static bool is_utf8(const unsigned char *s, const size_t size)
 {
     size_t i = 0;
-    int n;
 
     while (i < size) {
         const unsigned char c = s[i++];
+        unsigned char lo = 0x80, hi = 0xBF;
+        int n;
 
-        if (c == 0)                  return false;
-        else if (c < 0x80)           n = 0;
-        else if ((c & 0xE0) == 0xC0) n = 1;
-        else if ((c & 0xF0) == 0xE0) n = 2;
-        else if ((c & 0xF8) == 0xF0) n = 3;
-        else                         return false;
+        if (c == 0) {
+            return false;
+        } else if (c < 0x80) {
+            continue;
+        } else if (c >= 0xC2 && c <= 0xDF) {
+            n = 1;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            n = 2;
+            if (c == 0xE0) lo = 0xA0;  /* Reject overlong */
+            if (c == 0xED) hi = 0x9F;  /* Reject UTF-16 surrogates */
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            n = 3;
+            if (c == 0xF0) lo = 0x90;  /* Reject overlong */
+            if (c == 0xF4) hi = 0x8F;  /* Reject > U+10FFFF */
+        } else {
+            return false;
+        }
 
-        for (; n > 0; n--, i++) {
-            if (i >= size || (s[i] & 0xC0) != 0x80) {
+        if (i + (size_t)n > size || s[i] < lo || s[i] > hi) {
+            return false;
+        }
+        i++;
+        for (n--; n > 0; n--, i++) {
+            if ((s[i] & 0xC0) != 0x80) {
                 return false;
             }
         }
@@ -1633,6 +1761,19 @@ static bool strip_whitespace(Buffer *out, const char *text, const size_t size)
             if (!buffer_append(out, &text[i], 1)) {
                 return false;
             }
+        }
+    }
+    return true;
+}
+
+static bool is_ascii_text(const unsigned char *s, const size_t size)
+{
+    size_t i;
+
+    for (i = 0; i < size; i++) {
+        const unsigned char c = s[i];
+        if (!((c >= 0x20 && c <= 0x7E) || c == '\t' || c == '\r' || c == '\n')) {
+            return false;
         }
     }
     return true;
@@ -1694,13 +1835,18 @@ bool prepare_data(Buffer *out, DataType *type, const char *input,
                                                             : TYPE_BINARY;
     }
 
-    /* Hex transaction */
-    if (*type == TYPE_TX &&
-        hex_decode(out, (char *)compact.data, compact.size)) {
-        ok = true;
-        goto done;
+    /* Hex or binary transaction */
+    if (*type == TYPE_TX) {
+        if (hex_decode(out, (char *)compact.data, compact.size)) {
+            ok = true;
+            goto done;
+        }
+        buffer_clear(out);
+        if (is_ascii_text((const unsigned char *)input, size)) {
+            print_error("input is not a valid hex transaction");
+            goto done;
+        }
     }
-    buffer_clear(out);
 
     ok = buffer_append(out, input, size);
 
@@ -1718,7 +1864,7 @@ size_t qr_capacity(const int version, const QRecLevel level,
                    const QRencodeMode mode)
 {
     Segment seg = { mode, 0, 0 };
-    size_t lo = 0, hi = 7089;  /* The most any QR code can hold */
+    size_t lo = 0, hi = QRSPEC_MAX_BYTES;
 
     while (lo < hi) {
         const size_t mid = (lo + hi + 1) / 2;
@@ -1817,8 +1963,10 @@ bool bbqr_split(Animation *anim, const Format format, const DataType type,
         }
         frame = &anim->frames[anim->count - 1];
         if (!buffer_append(frame, text.data + offset, len)) {
+            wipe(header, sizeof(header));
             goto done;
         }
+        wipe(header, sizeof(header));
     }
     anim->mode = QR_MODE_AN;
     ok = true;
@@ -1875,6 +2023,7 @@ static void sha256_block(uint32_t h[8], const unsigned char *p)
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d;
     h[4] += e; h[5] += f; h[6] += g; h[7] += k;
+    wipe(w, sizeof(w));
 }
 
 void sha256(unsigned char digest[32], const unsigned char *data,
@@ -1903,6 +2052,8 @@ void sha256(unsigned char digest[32], const unsigned char *data,
     for (i = 0; i < 32; i++) {
         digest[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
     }
+    wipe(h, sizeof(h));
+    wipe(tail, sizeof(tail));
 }
 
 /*****************************************************************************/
@@ -1932,6 +2083,7 @@ static void xoshiro_seed(Xoshiro256 *rng, const unsigned char *data,
             rng->s[i] = rng->s[i] << 8 | digest[i * 8 + n];
         }
     }
+    wipe(digest, sizeof(digest));
 }
 
 static uint64_t xoshiro_next(Xoshiro256 *rng)
@@ -1957,7 +2109,10 @@ static double xoshiro_double(Xoshiro256 *rng)
 static uint64_t xoshiro_int(Xoshiro256 *rng, const uint64_t low,
                             const uint64_t high)
 {
-    return (uint64_t)(xoshiro_double(rng) * (double)(high - low + 1)) + low;
+    /* Guard against xoshiro_double() rounding up to 1.0 near UINT64_MAX */
+    const uint64_t value =
+        (uint64_t)(xoshiro_double(rng) * (double)(high - low + 1)) + low;
+    return value > high ? high : value;
 }
 
 /*
@@ -2034,7 +2189,10 @@ static size_t sampler_next(const DegreeSampler *ds, Xoshiro256 *rng)
 {
     const double r1 = xoshiro_double(rng);
     const double r2 = xoshiro_double(rng);
-    const size_t i = (size_t)((double)ds->count * r1);
+    size_t i = (size_t)((double)ds->count * r1);
+    if (i >= ds->count) {
+        i = ds->count - 1;
+    }
     return r2 < ds->probs[i] ? i : ds->aliases[i];
 }
 
@@ -2055,7 +2213,9 @@ static bool cbor_head(Buffer *out, const unsigned char major, const uint64_t n)
             head[1 + i] = (unsigned char)(n >> (8 * (len - 1 - i)));
         }
     }
-    return buffer_append(out, head, (size_t)len + 1);
+    const bool ok = buffer_append(out, head, (size_t)len + 1);
+    wipe(head, sizeof(head));
+    return ok;
 }
 
 /* Bytewords, minimal style: first and last letters, with a CRC-32 suffix */
@@ -2091,15 +2251,17 @@ static bool bytewords_append(Buffer *out, const unsigned char *data,
         const char pair[2] = { (char)(words[byte * 4] - 'a' + 'A'),
                                (char)(words[byte * 4 + 3] - 'a' + 'A') };
         if (!buffer_append(out, pair, 2)) {
+            wipe(checksum, sizeof(checksum));
             return false;
         }
     }
+    wipe(checksum, sizeof(checksum));
     return true;
 }
 
 /* Fountain encoder state, used to generate parts on demand */
 typedef struct {
-    char type[32];             /* UR type, e.g. "BYTES" */
+    char type[64];             /* UR type, e.g. "BYTES" or "CRYPTO-OUTPUT" */
     Buffer message;            /* CBOR-encoded data */
     uint32_t checksum;         /* CRC-32 of the message */
     size_t fragment_len;
@@ -2138,6 +2300,8 @@ static size_t ur_choose_fragments(UREncoder *ur, const uint32_t seq_num,
         memmove(&chosen[i + 1], &chosen[i], pick * sizeof(size_t));
         chosen[i] = value;
     }
+    wipe(seed, sizeof(seed));
+    wipe(&rng, sizeof(rng));
     return degree;
 }
 
@@ -2181,6 +2345,7 @@ static bool ur_part(UREncoder *ur, const uint32_t seq_num, Buffer *out)
          bytewords_append(out, cbor.data, cbor.size);
 
 done:
+    wipe(seq, sizeof(seq));
     free(chosen);
     free(mixed);
     free(cbor.data);
@@ -2233,8 +2398,9 @@ static void ur_free(void *ctx)
     free(ur);
 }
 
-bool ur_split(Animation *anim, const DataType type, const unsigned char *data,
-              const size_t size, const QRecLevel level)
+bool ur_split(Animation *anim, const DataType type, const char *ur_type,
+              const unsigned char *data, const size_t size,
+              const QRecLevel level)
 {
     UREncoder *ur = calloc(1, sizeof(UREncoder));
     size_t capacity, i;
@@ -2250,11 +2416,19 @@ bool ur_split(Animation *anim, const DataType type, const unsigned char *data,
         return false;
     }
 
-    /* Message is the data as a CBOR byte string; PSBTs have their own type */
-    strcpy(ur->type, type == TYPE_PSBT ? "CRYPTO-PSBT" : "BYTES");
-    if (!cbor_head(&ur->message, 2, size) ||
-        !buffer_append(&ur->message, data, size)) {
-        goto fail;
+    if (ur_type != NULL && ur_type[0] != '\0') {
+        /* Custom UR type: payload is passed through as raw CBOR */
+        strcpy(ur->type, ur_type);
+        if (!buffer_append(&ur->message, data, size)) {
+            goto fail;
+        }
+    } else {
+        /* Message is the data as a CBOR byte string; PSBTs have their own type */
+        strcpy(ur->type, type == TYPE_PSBT ? "CRYPTO-PSBT" : "BYTES");
+        if (!cbor_head(&ur->message, 2, size) ||
+            !buffer_append(&ur->message, data, size)) {
+            goto fail;
+        }
     }
     ur->checksum = (uint32_t)crc32(0, ur->message.data,
                                    (uInt)ur->message.size);
@@ -2276,6 +2450,10 @@ bool ur_split(Animation *anim, const DataType type, const unsigned char *data,
     /* Multiple parts: the smallest number of equally-sized fragments
        (of at least 10 bytes, like the reference) that fit */
     for (ur->seq_len = 2;; ur->seq_len++) {
+        if (ur->seq_len > UR_MAX_SEQ_NUM) {
+            print_error("data too large for UR, try a higher QR version (-v)");
+            goto fail;
+        }
         ur->fragment_len = (ur->message.size + ur->seq_len - 1) / ur->seq_len;
         if (ur->fragment_len < 10) {
             print_error("QR version too small for UR");
@@ -2344,11 +2522,23 @@ bool numbered_split(Animation *anim, const Buffer *text,
 {
     const size_t capacity = qr_capacity(anim->version, level, QR_MODE_8);
     char prefix[48];
-    size_t count, target, start, end, n, i;
+    size_t max_char = 1, count, target, start, end, n, i;
 
     anim->mode = QR_MODE_8;
     if (text->size <= capacity) {
         return animation_add(anim, text->data, text->size);
+    }
+
+    /* Longest single UTF-8 character, so parts never split one */
+    for (i = 0; i < text->size; ) {
+        size_t len = 1;
+        while (i + len < text->size && (text->data[i + len] & 0xC0) == 0x80) {
+            len++;
+        }
+        if (len > max_char) {
+            max_char = len;
+        }
+        i += len;
     }
 
     for (count = 2;; count++) {
@@ -2356,20 +2546,32 @@ bool numbered_split(Animation *anim, const Buffer *text,
                                                    "p%luof%lu ",
                                                    (unsigned long)count,
                                                    (unsigned long)count);
-        if (prefix_len + 1 > capacity || count > text->size) {
+        size_t max_chunk, min_count;
+
+        if (prefix_len + max_char > capacity || count > text->size) {
             print_error("QR version too small for numbered parts");
             return false;
         }
-        target = (text->size + count - 1) / count;
-        if (target + prefix_len > capacity) {
+        max_chunk = capacity - prefix_len;
+        min_count = (text->size + max_chunk - 1) / max_chunk;
+        if (min_count > count) {
+            count = min_count - 1;
             continue;
+        }
+        target = (text->size + count - 1) / count;
+        if (target < max_char) {
+            target = max_char;
         }
         /* Count the parts needed when splitting at character boundaries */
         for (n = 0, start = 0; start < text->size; n++, start = end) {
             end = start + target < text->size ? start + target : text->size;
-            while (end < text->size && end > start + 1 &&
+            while (end < text->size && end > start &&
                    (text->data[end] & 0xC0) == 0x80) {
                 end--;
+            }
+            if (end == start) {
+                print_error("QR version too small for numbered parts");
+                return false;
             }
         }
         if (n <= count) {
@@ -2386,7 +2588,7 @@ bool numbered_split(Animation *anim, const Buffer *text,
         bool ok;
 
         end = start + target < text->size ? start + target : text->size;
-        while (end < text->size && end > start + 1 &&
+        while (end < text->size && end > start &&
                (text->data[end] & 0xC0) == 0x80) {
             end--;
         }
@@ -2555,8 +2757,13 @@ static bool txqr_frame(TXQREncoder *tx, const size_t code, Buffer *out)
     header_len = snprintf(header, sizeof(header), "%lu/%lu/%lu|",
                           (unsigned long)code, (unsigned long)tx->chunk_len,
                           (unsigned long)tx->text.size);
-    return buffer_append(out, header, (size_t)header_len) &&
-           buffer_append(out, tx->mixed, len);
+    {
+        const bool ok = buffer_append(out, header, (size_t)header_len) &&
+                        buffer_append(out, tx->mixed, len);
+        wipe(&mt, sizeof(mt));
+        wipe(header, sizeof(header));
+        return ok;
+    }
 }
 
 static bool txqr_more(void *ctx, size_t index, Buffer *out)
@@ -2661,15 +2868,139 @@ fail:
 }
 
 /*****************************************************************************/
-/* Platform specifics                                                        */
+/* Command-line option parser (short and GNU-style long options)             */
 /*****************************************************************************/
 
-/* MinGW's getopt() reorders arguments, unless told not to with a '+' */
-#ifdef _WIN32
-#define GETOPT_PREFIX "+"
-#else
-#define GETOPT_PREFIX ""
-#endif
+typedef struct {
+    char short_opt;
+    const char *long_opt;
+    bool has_arg;
+} OptionSpec;
+
+static const OptionSpec option_specs[] = {
+    { 'm', "mode",       true  },
+    { 'v', "qr-version", true  },
+    { 'e', "ec-level",   true  },
+    { 'l', "large",      false },
+    { 'c', "compact",    false },
+    { 'b', "border",     true  },
+    { 'i', "invert",     false },
+    { 'p', "plain",      false },
+    { 'u', "utf8-bom",   false },
+    { 'U', "utf8-eci",   false },
+    { 'a', "animate",    true  },
+    { 't', "type",       true  },
+    { 'f', "fps",        true  },
+    { 'n', "frames",     true  },
+    { 'r', "raw",        false },
+    { 'h', "help",       false },
+    { 'V', "version",    false },
+};
+
+typedef struct {
+    int index;         /* Next argv index to inspect */
+    const char *group; /* Next char in a short-option bundle (e.g. -lci) */
+    bool ended;        /* True once "--" has been seen */
+} OptParser;
+
+/*
+ * Parse the next short option, long option, or positional argument without
+ * permuting argv.  Returns the short option character, 0 for a positional
+ * argument (stored in *arg), -1 when done, or '?' on an option error.
+ */
+static int next_option(OptParser *p, const int argc, char **argv,
+                       const char **arg)
+{
+    const size_t spec_count = sizeof(option_specs) / sizeof(option_specs[0]);
+    size_t i;
+
+    *arg = NULL;
+    for (;;) {
+        if (p->group != NULL && *p->group != '\0') {
+            const char ch = *p->group++;
+
+            for (i = 0; i < spec_count; i++) {
+                if (option_specs[i].short_opt == ch) {
+                    if (option_specs[i].has_arg) {
+                        if (*p->group != '\0') {
+                            *arg = p->group;
+                            p->group = NULL;
+                        } else if (p->index < argc) {
+                            *arg = argv[p->index++];
+                            p->group = NULL;
+                        } else {
+                            fprintf(stderr,
+                                    "Error: option '-%c' requires an argument" EOL,
+                                    ch);
+                            return '?';
+                        }
+                    } else if (*p->group == '\0') {
+                        p->group = NULL;
+                    }
+                    return ch;
+                }
+            }
+            fprintf(stderr, "Error: unknown option '-%c'" EOL, ch);
+            return '?';
+        }
+
+        if (p->index >= argc) {
+            return -1;
+        }
+        if (p->ended) {
+            *arg = argv[p->index++];
+            return 0;
+        }
+        if (strcmp(argv[p->index], "--") == 0) {
+            p->ended = true;
+            p->index++;
+            continue;
+        }
+        if (argv[p->index][0] == '-' && argv[p->index][1] == '-') {
+            const char *name = argv[p->index++] + 2;
+            const char *eq = strchr(name, '=');
+            const size_t name_len = eq != NULL ? (size_t)(eq - name)
+                                               : strlen(name);
+
+            for (i = 0; i < spec_count; i++) {
+                if (strlen(option_specs[i].long_opt) == name_len &&
+                    memcmp(option_specs[i].long_opt, name, name_len) == 0) {
+                    if (option_specs[i].has_arg) {
+                        if (eq != NULL) {
+                            *arg = eq + 1;
+                        } else if (p->index < argc) {
+                            *arg = argv[p->index++];
+                        } else {
+                            fprintf(stderr,
+                                    "Error: option '--%s' requires an argument" EOL,
+                                    option_specs[i].long_opt);
+                            return '?';
+                        }
+                    } else if (eq != NULL) {
+                        fprintf(stderr,
+                                "Error: option '--%s' does not take an argument" EOL,
+                                option_specs[i].long_opt);
+                        return '?';
+                    }
+                    return option_specs[i].short_opt;
+                }
+            }
+            fprintf(stderr, "Error: unknown option '--%.*s'" EOL,
+                    (int)name_len, name);
+            return '?';
+        }
+        if (argv[p->index][0] == '-' && argv[p->index][1] != '\0') {
+            p->group = argv[p->index++] + 1;
+            continue;
+        }
+        *arg = argv[p->index++];
+        return 0;
+    }
+}
+
+/*****************************************************************************/
+/* Platform specifics                                                        */
+/*****************************************************************************/
 
 #ifdef _WIN32
 static UINT saved_output_cp = 0;
@@ -2747,13 +3078,16 @@ static char **utf8_arguments(int *argc, char **crt_argv)
         WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, argv[i], size, NULL, NULL);
     }
 
+done:
     for (i = 0; i < crt_argc; i++) {
         wipe(crt_argv[i], strlen(crt_argv[i]));
     }
-    wipe(command_line, wcslen(command_line) * sizeof(WCHAR));
-    wipe(ansi_command_line, strlen(ansi_command_line));
-
-done:
+    if (command_line != NULL) {
+        wipe(command_line, wcslen(command_line) * sizeof(WCHAR));
+    }
+    if (ansi_command_line != NULL) {
+        wipe(ansi_command_line, strlen(ansi_command_line));
+    }
     if (wide != NULL) {
         for (i = 0; i < *argc; i++) {
             wipe(wide[i], wcslen(wide[i]) * sizeof(WCHAR));
@@ -2774,14 +3108,53 @@ static void free_arguments(int argc, char **argv)
 }
 #endif
 
+/* Query STDOUT terminal dimensions; returns false if unavailable */
+static bool get_terminal_size(int *cols, int *rows)
+{
+#ifdef _WIN32
+    CONSOLE_SCREEN_BUFFER_INFO csbi;
+
+    if (!GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &csbi)) {
+        return false;
+    }
+    *cols = csbi.srWindow.Right - csbi.srWindow.Left + 1;
+    *rows = csbi.srWindow.Bottom - csbi.srWindow.Top + 1;
+    return *cols > 0 && *rows > 0;
+#elif defined(TIOCGWINSZ)
+    struct winsize ws;
+
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) != 0 ||
+        ws.ws_col == 0 || ws.ws_row == 0) {
+        return false;
+    }
+    *cols = ws.ws_col;
+    *rows = ws.ws_row;
+    return true;
+#else
+    (void)cols;
+    (void)rows;
+    return false;
+#endif
+}
+
 /* Set when asked to stop (Ctrl+C), so that memory gets wiped on the way out */
 static volatile sig_atomic_t interrupted = 0;
+static volatile sig_atomic_t caught_signal = 0;
+static volatile sig_atomic_t resized = 0;
 
 static void on_signal(int signum)
 {
-    (void)signum;
+    caught_signal = signum;
     interrupted = 1;
 }
+
+#ifdef SIGWINCH
+static void on_resize(int signum)
+{
+    (void)signum;
+    resized = 1;
+}
+#endif
 
 static void catch_signals(void)
 {
@@ -2800,22 +3173,53 @@ static void catch_signals(void)
     for (i = 0; i < sizeof(signals) / sizeof(signals[0]); i++) {
         sigaction(signals[i], &action, NULL);
     }
+#ifdef SIGWINCH
+    action.sa_handler = on_resize;
+    action.sa_flags = SA_RESTART;
+    sigaction(SIGWINCH, &action, NULL);
+    action.sa_flags = 0;
+#endif
     /* A closed pipe makes writing fail, instead of killing the process */
     action.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &action, NULL);
 #endif
 }
 
-/* Keep the data out of core dumps, and (on Linux) out of reach of debuggers */
+/* Keep the data out of core dumps and out of reach of debuggers */
 static void protect_process(void)
 {
-#ifndef _WIN32
+#ifdef _WIN32
+    SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
+#else
     const struct rlimit no_core = { 0, 0 };
 
     setrlimit(RLIMIT_CORE, &no_core);
 #endif
 #ifdef __linux__
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+#endif
+#if defined(__APPLE__) && defined(PT_DENY_ATTACH)
+    ptrace(PT_DENY_ATTACH, 0, 0, 0);
+#endif
+#if defined(__FreeBSD__) && defined(PROC_TRACE_CTL) && \
+    defined(PROC_TRACE_CTL_DISABLE)
+    {
+        int disable = PROC_TRACE_CTL_DISABLE;
+        procctl(P_PID, 0, PROC_TRACE_CTL, &disable);
+    }
+#endif
+}
+
+/* Best-effort lock of a small secret buffer in RAM to keep it out of swap */
+static void lock_memory(const void *ptr, const size_t size)
+{
+    if (ptr == NULL || size == 0 || size > 64 * 1024) {
+        return;
+    }
+#ifdef _WIN32
+    VirtualLock((LPVOID)ptr, size);
+#else
+    (void)mlock(ptr, size);
 #endif
 }
 
@@ -2829,6 +3233,30 @@ static void scrub_stack_now(void)
 
 /* Called through a volatile pointer, so that it can't be inlined into main() */
 static void (*const volatile scrub_stack)(void) = scrub_stack_now;
+
+/* Monotonic timestamp in nanoseconds, or 0 if unavailable */
+static int64_t monotonic_ns(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0 ||
+        !QueryPerformanceCounter(&now)) {
+        return 0;
+    }
+    return (int64_t)((now.QuadPart / freq.QuadPart) * 1000000000LL +
+                     (now.QuadPart % freq.QuadPart) * 1000000000LL / freq.QuadPart);
+#elif defined(CLOCK_MONOTONIC)
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
 
 /* Wait for the given number of nanoseconds, or until interrupted */
 static void wait_ns(const long ns)
@@ -2852,12 +3280,15 @@ static void wait_ns(const long ns)
 /* Playback                                                                  */
 /*****************************************************************************/
 
-/* Render a frame into `out`; returns its number of text rows, or -1 */
+/* Render a frame into `out`; stores cell dimensions if requested, returns rows or -1 */
 int render_frame(Buffer *out, const Animation *anim, const Buffer *frame,
-                 const Options *options)
+                 const Options *options, int *out_cols)
 {
     QRcode *code = encode_as((const char *)frame->data, frame->size,
                              anim->version, options->ec_level, anim->mode);
+    const int module_w = options->large ? (options->compact ? 2 : 4)
+                                        : (options->compact ? 1 : 2);
+    const int module_h = options->large ? 2 : 1;
     int rows;
 
     if (code == NULL || (anim->version != 0 &&
@@ -2866,11 +3297,11 @@ int render_frame(Buffer *out, const Animation *anim, const Buffer *frame,
         qrcode_free(code);
         return -1;
     }
+    if (out_cols != NULL) {
+        *out_cols = ((code->width + options->border * 2) * module_w + 1) / 2;
+    }
     rows = render_qr(out, code, options->border, options->invert,
-                     !options->plain,
-                     options->large ? (options->compact ? 2 : 4)
-                                    : (options->compact ? 1 : 2),
-                     options->large ? 2 : 1);
+                     !options->plain, module_w, module_h);
     qrcode_free(code);
     if (rows < 0) {
         print_error("out of memory");
@@ -2903,19 +3334,41 @@ int play(const Animation *anim, const Options *options, const size_t count,
     const bool loop = !options->raw && terminal &&
                       (anim->count > 1 || count > 1);
     const size_t total = count > 0 ? count : loop ? 0 : anim->count;
+    const bool use_cache = loop && anim->more == NULL && anim->count <= 64;
+    Buffer *cache = NULL;
+    int *cache_cols = NULL;
+    int *cache_rows = NULL;
     Buffer extra = { NULL, 0, 0 };
     Buffer out = { NULL, 0, 0 };
-    char move[32];
     size_t i;
-    int rows = 0;
+    int rows = 0, cols = 0;
+    int term_cols = 0, term_rows = 0;
+    bool overflowed = false;
     bool ok = true;
 
+    if (use_cache) {
+        cache = calloc(anim->count, sizeof(Buffer));
+        cache_cols = calloc(anim->count, sizeof(int));
+        cache_rows = calloc(anim->count, sizeof(int));
+        if (cache == NULL || cache_cols == NULL || cache_rows == NULL) {
+            free(cache);
+            free(cache_cols);
+            free(cache_rows);
+            cache = NULL;
+            cache_cols = NULL;
+            cache_rows = NULL;
+        }
+    }
+
     if (loop) {
-        fputs("\x1b[?25l", stdout);  /* Hide cursor */
+        /* Alternate screen buffer keeps scrollback clean and handles resizes */
+        fputs("\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H", stdout);
     }
 
     for (i = 0; (total == 0 || i < total) && !interrupted && ok; i++) {
+        const int64_t start_ns = loop ? monotonic_ns() : 0;
         const Buffer *frame = get_frame(anim, i, &extra);
+        bool check_size = false;
 
         if (frame == NULL) {
             print_error("out of memory");
@@ -2929,35 +3382,93 @@ int play(const Animation *anim, const Options *options, const size_t count,
             continue;
         }
 
-        if (loop && rows > 0) {
-            snprintf(move, sizeof(move), "\x1b[%dA", rows);  /* Redraw */
-            ok = buffer_puts(&out, move);
-        } else if (!loop && i > 0) {
+        if (loop) {
+            if (resized) {
+                resized = 0;
+                check_size = true;
+                ok = buffer_puts(&out, "\x1b[2J\x1b[H");
+            } else if (i > 0) {
+                ok = buffer_puts(&out, "\x1b[H");
+            } else {
+                check_size = true;
+            }
+        } else if (i > 0) {
             ok = buffer_puts(&out, EOL);
         }
-        if (!ok || (rows = render_frame(&out, anim, frame, options)) < 0 ||
-            !buffer_flush(&out)) {
+        if (ok && cache != NULL) {
+            const size_t slot = i % anim->count;
+            if (cache[slot].data == NULL) {
+                cache_rows[slot] = render_frame(&cache[slot], anim, frame,
+                                                options, &cache_cols[slot]);
+                if (cache_rows[slot] < 0) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                cols = cache_cols[slot];
+                rows = cache_rows[slot];
+                ok = buffer_append(&out, cache[slot].data, cache[slot].size);
+            }
+        } else if (ok) {
+            rows = render_frame(&out, anim, frame, options, &cols);
+            ok = rows >= 0;
+        }
+        if (!ok || !buffer_flush(&out)) {
             ok = false;
             break;
         }
 
+        if (loop && check_size && get_terminal_size(&term_cols, &term_rows)) {
+            overflowed = cols > term_cols || rows > term_rows;
+        }
+
         if (loop) {
-            wait_ns(frame_ns);
+            long delay_ns = frame_ns;
+            if (start_ns > 0) {
+                const int64_t elapsed = monotonic_ns() - start_ns;
+                if (elapsed > 0) {
+                    delay_ns = elapsed < frame_ns ? frame_ns - (long)elapsed : 0;
+                }
+            }
+            if (delay_ns > 0) {
+                wait_ns(delay_ns);
+            }
         }
     }
 
     if (loop) {
-        /* Erase the last frame, rather than leave it on the screen */
-        if (rows > 0) {
-            printf("\x1b[%dA\x1b[J", rows);
-        }
-        fputs("\x1b[?25h", stdout);  /* Show cursor */
+        /* Wipe the alternate screen before restoring the user's screen */
+        fputs("\x1b[2J\x1b[H\x1b[?25h\x1b[?1049l", stdout);
     }
     fflush(stdout);
+    if (loop && overflowed) {
+        fprintf(stderr,
+                "Warning: QR code (%dx%d) exceeds terminal size (%dx%d); "
+                "try -c or a lower -v" EOL,
+                cols, rows, term_cols, term_rows);
+    }
+    if (cache != NULL) {
+        for (i = 0; i < anim->count; i++) {
+            free(cache[i].data);
+        }
+        free(cache);
+        free(cache_cols);
+        free(cache_rows);
+    }
     free(extra.data);
     free(out.data);
 
-    return (!ok || ferror(stdout)) ? 1 : 0;
+    if (!ok || ferror(stdout)) {
+        return 1;
+    }
+    if (interrupted) {
+        /* Ctrl+C is the normal way to end an infinite interactive animation */
+        if (loop && total == 0 && caught_signal == SIGINT) {
+            return 0;
+        }
+        return 128 + (int)caught_signal;
+    }
+    return 0;
 }
 
 int main(int argc, char *argv[])
@@ -2995,19 +3506,24 @@ int main(int argc, char *argv[])
         .border = 1,
         .invert = false,
         .plain = false,
+        .unicode = false,
+        .eci = false,
         .format = FORMAT_NONE,
         .data_type = TYPE_AUTO,
         .fps = ANIM_FPS,
         .frames = 0,
         .raw = false
     };
+    bool mode_set = false;
     bool type_set = false;
     bool fps_set = false;
     bool version_set = false;
+    OptParser parser = { 1, NULL, false };
+    const char *optval = NULL;
 
     /* Parse CLI arguments (options may come before or after STRING) */
-    while (optind < argc) {
-        if ((c = getopt(argc, argv, GETOPT_PREFIX "m:v:e:lcb:ipua:t:f:n:rhV")) == -1) {
+    while ((c = next_option(&parser, argc, argv, &optval)) != -1) {
+        if (c == 0) {
             if (str != NULL) {
                 print_error("too many arguments");
                 fprintf(stderr, EOL "%s" EOL, help_msg);
@@ -3016,36 +3532,36 @@ int main(int argc, char *argv[])
             }
             /* Take the data out of argv, which also removes it from the
                list of running processes (on Linux and BSD) */
-            str_size = strlen(argv[optind]);
+            str_size = strlen(optval);
             if ((input_buf = malloc(str_size + 1)) == NULL) {
                 print_error("out of memory");
                 ret = 1;
                 goto exit;
             }
-            memcpy(input_buf, argv[optind], str_size + 1);
-            wipe(argv[optind], str_size);
+            memcpy(input_buf, optval, str_size + 1);
+            wipe(argv[parser.index - 1], str_size);
             str = input_buf;
-            optind++;
             continue;
         }
 
         switch (c) {
             case 'm':
-                options.encode_mode = get_qr_encode_mode(optarg);
+                options.encode_mode = get_qr_encode_mode(optval);
                 if (options.encode_mode == QR_MODE_NUL) {
                     goto invalid_options;
                 }
+                mode_set = true;
                 break;
 
             case 'v':
-                if (!parse_int(optarg, 0, QRSPEC_VERSION_MAX, &options.version)) {
+                if (!parse_int(optval, 1, QRSPEC_VERSION_MAX, &options.version)) {
                     goto invalid_options;
                 }
                 version_set = true;
                 break;
 
             case 'e':
-                if ((c = get_qr_ec_level(optarg)) < 0) {
+                if ((c = get_qr_ec_level(optval)) < 0) {
                     goto invalid_options;
                 }
                 options.ec_level = (QRecLevel)c;
@@ -3060,7 +3576,7 @@ int main(int argc, char *argv[])
                 break;
 
             case 'b':
-                if (!parse_int(optarg, 1, 4, &options.border)) {
+                if (!parse_int(optval, 1, 4, &options.border)) {
                     goto invalid_options;
                 }
                 break;
@@ -3077,28 +3593,37 @@ int main(int argc, char *argv[])
                 options.unicode = true;
                 break;
 
+            case 'U':
+                options.eci = true;
+                break;
+
             case 'a':
-                if ((options.format = get_format(optarg)) == FORMAT_NONE) {
+                if ((options.format = get_format(optval)) == FORMAT_NONE) {
                     goto invalid_options;
                 }
                 break;
 
             case 't':
-                if ((options.data_type = get_data_type(optarg)) < 0) {
+                if ((c = get_data_type(optval)) >= 0) {
+                    options.data_type = c;
+                    options.ur_type[0] = '\0';
+                } else if (parse_ur_type(optval, options.ur_type)) {
+                    options.data_type = TYPE_CBOR;
+                } else {
                     goto invalid_options;
                 }
                 type_set = true;
                 break;
 
             case 'f':
-                if (!parse_int(optarg, 1, 30, &options.fps)) {
+                if (!parse_int(optval, 1, 30, &options.fps)) {
                     goto invalid_options;
                 }
                 fps_set = true;
                 break;
 
             case 'n':
-                if (!parse_int(optarg, 1, 1000000, &options.frames)) {
+                if (!parse_int(optval, 1, 1000000, &options.frames)) {
                     goto invalid_options;
                 }
                 break;
@@ -3134,8 +3659,13 @@ int main(int argc, char *argv[])
             ret = 1;
             goto exit;
         }
-    } else if (options.encode_mode != QR_MODE_8 || options.unicode) {
+    } else if (options.ur_type[0] != '\0' && options.format != FORMAT_UR) {
+        print_error("-t ur:... works only with -a ur");
+        ret = 1;
+        goto exit;
+    } else if (mode_set || options.unicode || options.eci) {
         print_error(options.unicode ? "-u can't be used with -a"
+                    : options.eci   ? "-U can't be used with -a"
                                     : "-m can't be used with -a");
         ret = 1;
         goto exit;
@@ -3147,13 +3677,13 @@ int main(int argc, char *argv[])
             if (!interrupted) {
                 print_error("unable to read from STDIN");
             }
-            ret = interrupted ? 130 : 1;
+            ret = interrupted ? 128 + (int)caught_signal : 1;
             goto exit;
         }
     }
 
     if (interrupted) {
-        ret = 130;
+        ret = 128 + (int)caught_signal;
         goto exit;
     }
 
@@ -3164,10 +3694,14 @@ int main(int argc, char *argv[])
         ret = 1;
         goto exit;
     }
+    lock_memory(input_buf, str_size);
 
-    /* Enforce colorless output mode for non-terminal environments */
-    if (!terminal) {
-        options.plain = true;
+    /* Enforce colorless output for non-terminals or when NO_COLOR is set */
+    {
+        const char *no_color = getenv("NO_COLOR");
+        if (!terminal || (no_color != NULL && no_color[0] != '\0')) {
+            options.plain = true;
+        }
     }
 
     /*****************************************/
@@ -3182,9 +3716,13 @@ int main(int argc, char *argv[])
         DataType type = (DataType)options.data_type;
         Buffer data = { NULL, 0, 0 };
         bool ok = prepare_data(&data, &type, str, str_size);
+        if (ok) {
+            lock_memory(data.data, data.size);
+        }
 
         if (ok && options.format == FORMAT_UR) {
-            ok = ur_split(&anim, type, data.data, data.size, options.ec_level);
+            ok = ur_split(&anim, type, options.ur_type,
+                          data.data, data.size, options.ec_level);
         } else if (ok && (options.format == FORMAT_NUMBERED ||
                           options.format == FORMAT_TXQR)) {
             Buffer text = { NULL, 0, 0 };
@@ -3232,7 +3770,7 @@ int main(int argc, char *argv[])
 
     const char *error = NULL;
     QRcode *qr = encode(str, str_size, options.version, options.ec_level,
-                        options.encode_mode, &error);
+                        options.encode_mode, options.eci, &error);
     free(str_bom);
 
     /* Bail out if unable to encode the data */
@@ -3262,6 +3800,13 @@ exit:
     free(input_buf);
 #ifdef _WIN32
     free_arguments(argc, argv);
+#else
+    {
+        int i;
+        for (i = 1; i < argc; i++) {
+            wipe(argv[i], strlen(argv[i]));
+        }
+    }
 #endif
     scrub_stack();
     return ret;

@@ -244,22 +244,23 @@ HELP='Usage: qr [OPTIONS] STRING
   or:  cat FILE | qr [OPTIONS]
 
 Options:
-  -m  QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
-  -v  QR version    [1-40] (the default is 10 for -a)
-  -e  QR EC level   [lmqh] or [1-4]
-  -l  use two characters per block
-  -c  compact mode
-  -b  border width  [1-4] (the default is 1)
-  -i  invert colors
-  -p  force colorless output
-  -u  add a UTF-8 BOM to the encoded data
-  -a  animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
-  -t  data type     [auto|psbt|tx|json|cbor|text|binary] (for -a)
-  -f  frame rate    [1-30] (frames per second, the default is 4)
-  -n  number of frames to output (for -a)
-  -r  print frame contents instead of QR codes (for -a)
-  -h  print help info and exit
-  -V  print version info and exit'
+  -m, --mode        QR mode       [na8k] (n = number, a = alphabet, 8 = 8-bit, k = Kanji)
+  -v, --qr-version  QR version    [1-40] (the default is 10 for -a)
+  -e, --ec-level    QR EC level   [lmqh] or [1-4]
+  -l, --large       use two characters per block
+  -c, --compact     compact mode
+  -b, --border      border width  [1-4] (the default is 1)
+  -i, --invert      invert colors
+  -p, --plain       force colorless output
+  -u, --utf8-bom    add a UTF-8 BOM to the encoded data
+  -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)
+  -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
+  -t, --type        data type     [auto|psbt|tx|json|cbor|text|binary|ur:TYPE] (for -a)
+  -f, --fps         frame rate    [1-30] (frames per second, the default is 4)
+  -n, --frames      number of frames to output (for -a)
+  -r, --raw         print frame contents instead of QR codes (for -a)
+  -h, --help        print help info and exit
+  -V, --version     print version info and exit'
 
 ###############################################################################
 # Command line and rendering
@@ -352,7 +353,7 @@ test "$(echo bar | qr -p foo)" = "$(qr -p foo < /dev/null)"
 EOF
 
 check 'rejects invalid option values' <<'EOF'
-for o in '-e z' '-e lol' '-v abc' '-v 41' '-b 0' '-b 2x' '-m x'; do
+for o in '-e z' '-e lol' '-v 0' '-v abc' '-v 41' '-b 0' '-b 2x' '-m x'; do
     qr $o foo 2> /dev/null && echo "accepted: $o"
 done
 true
@@ -434,19 +435,25 @@ check 'rejects options that need -a, or that can'"'"'t go with it' 0 '1
 1
 1
 1
+1
+1
 ' 'Error: -t works only with -a
 Error: -r works only with -a
 Error: -n works only with -a
 Error: -f works only with -a
 Error: -m can'"'"'t be used with -a
+Error: -m can'"'"'t be used with -a
 Error: -u can'"'"'t be used with -a
+Error: -U can'"'"'t be used with -a
 ' <<'EOF'
 qr -t psbt foo; echo $?
 qr -r foo; echo $?
 qr -n 2 foo; echo $?
 qr -f 2 foo; echo $?
 qr -a bbqr -m n 1; echo $?
+qr -a bbqr -m 8 1; echo $?
 qr -a bbqr -u -r hi; echo $?
+qr -a bbqr -U -r hi; echo $?
 EOF
 
 check 'outputs the requested number of frames' 0 'B$HU010068656C6C6F
@@ -691,6 +698,252 @@ for t in 'l 5' 'm 8' 'q 11' 'h 14'; do
 done
 qr -p -l -b 4 -v 5 -e l 'Hello, World!' | scan 14 --raw
 echo "exit $?"
+EOF
+
+check 'handles -- end-of-options sentinel without crashing' 0 '1
+0
+1
+' <<'EOF'
+qr -- 2> /dev/null; echo $?
+test "$(printf 'hello' | qr -p --)" = "$(qr -p hello)" && echo $?
+qr -- -foo -h 2> /dev/null; echo $?
+test "$(qr -p -- -h)" = "$(printf '%s' '-h' | qr -p)"
+EOF
+
+check 'rejects numbered parts when QR version cannot hold a UTF-8 character' 0 '1
+9
+' 'Error: QR version too small for numbered parts
+' <<'EOF'
+printf '😀😀😀😀😀😀😀😀😀😀' | qr -a numbered -v 1 -e q -r
+echo $?
+printf '😀😀😀😀😀😀😀😀😀' | qr -a numbered -v 1 -e q -r | wc -l | tr -d ' '
+EOF
+
+check 'fast-fails on oversized single-QR input' 1 '' 'Error: input is too long for a QR code
+' <<'EOF'
+head -c 200000 /dev/zero | qr
+EOF
+
+check 'classifies invalid UTF-8 sequences as binary' 0 'B$HB0100C080
+B$HB0100E09FBF
+B$HB0100EDA080
+B$HB0100F4908080
+B$HU0100F48FBFBF
+' <<'EOF'
+printf '\300\200' | qr -a bbqr-hex -r
+printf '\340\237\277' | qr -a bbqr-hex -r
+printf '\355\240\200' | qr -a bbqr-hex -r
+printf '\364\220\200\200' | qr -a bbqr-hex -r
+printf '\364\217\277\277' | qr -a bbqr-hex -r
+EOF
+
+check 'rejects malformed hex for -t tx while accepting binary transactions' 0 'exit 1
+exit 1
+B$HT01000200000001
+' 'Error: input is not a valid hex transaction
+Error: input is not a valid hex transaction
+' <<'EOF'
+printf '0200abc' | qr -a bbqr-hex -t tx -r; echo "exit $?"
+printf '0200zzzz' | qr -a bbqr-hex -t tx -r; echo "exit $?"
+printf '\002\000\000\000\001' | qr -a bbqr-hex -t tx -r
+EOF
+
+check 'respects NO_COLOR and emits high-contrast ANSI sequences on a TTY' <<'EOF'
+python3 - "$QR" <<'PY'
+import os, sys
+try:
+    import pty
+except ImportError:
+    sys.exit(0)
+
+qr_bin = sys.argv[1]
+
+def run_pty(env_updates):
+    env = os.environ.copy()
+    env.pop("NO_COLOR", None)
+    env.pop("COLORTERM", None)
+    env.update(env_updates)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(qr_bin, [qr_bin, "Hello"], env)
+    chunks = []
+    while True:
+        try:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+        except OSError:
+            break
+    os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    return b"".join(chunks)
+
+out_256 = run_pty({"TERM": "xterm-256color"})
+assert b"\x1b[48;5;16m\x1b[38;5;231m" in out_256
+
+out_true = run_pty({"TERM": "xterm-256color", "COLORTERM": "truecolor"})
+assert b"\x1b[48;2;0;0;0m\x1b[38;2;255;255;255m" in out_true
+
+out_nocolor = run_pty({"TERM": "xterm-256color", "NO_COLOR": "1"})
+assert b"\x1b[" not in out_nocolor
+PY
+EOF
+
+check 'uses alt-screen, warns on small terminal, and sets signal exit codes' <<'EOF'
+python3 - "$QR" <<'PY'
+import os, signal, struct, sys, time
+try:
+    import fcntl, pty, termios
+except ImportError:
+    sys.exit(0)
+
+qr_bin = sys.argv[1]
+
+def run_anim(args, rows, cols, send_sig=None):
+    pid, fd = pty.fork()
+    if pid == 0:
+        fcntl.ioctl(sys.stdout.fileno(), termios.TIOCSWINSZ,
+                    struct.pack("HHHH", rows, cols, 0, 0))
+        os.execv(qr_bin, [qr_bin] + args)
+    chunks = []
+    sent = False
+    while True:
+        try:
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+            if send_sig is not None and not sent and b"\x1b[?1049h" in b"".join(chunks):
+                time.sleep(0.05)
+                os.kill(pid, send_sig)
+                sent = True
+        except OSError:
+            break
+    os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    assert os.WIFEXITED(status)
+    return os.WEXITSTATUS(status), b"".join(chunks)
+
+code, out = run_anim(["-a", "bbqr-hex", "-n", "2", "-f", "30", "hello"], 10, 10)
+assert code == 0
+assert b"\x1b[?1049h" in out and b"\x1b[?1049l" in out
+assert b"exceeds terminal size (10x10)" in out
+
+code_term, _ = run_anim(["-a", "bbqr-hex", "-v", "1", "-f", "10", "a" * 80], 40, 80, signal.SIGTERM)
+assert code_term == 128 + signal.SIGTERM, f"expected {128 + signal.SIGTERM}, got {code_term}"
+
+code_int, _ = run_anim(["-a", "bbqr-hex", "-v", "1", "-f", "10", "a" * 80], 40, 80, signal.SIGINT)
+assert code_int == 0, f"expected 0, got {code_int}"
+PY
+EOF
+
+check 'encodes custom UR types with raw CBOR passthrough' 0 'UR:BYTES/HDEYMEJTSWHHYLKEPMYKHHTSYTSNOYOYAXAEDSUTTYDMMHHPKTPMSRJTGWDPFNSBOXGWLBAAWZUEFYWKDPLRSRJYNBVYGABWJLDAPFCSDWKBRKCH
+UR:CRYPTO-SEED/OYADGDADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOADAOAOKNGEVDGE
+1 UR:CRYPTO-OUTPUT/1-5
+1 UR:CRYPTO-OUTPUT/6-5
+1
+1
+1
+1
+' 'Error: -t ur:... works only with -a ur
+' <<'EOF'
+printf '\130\062\221\156\306\134\367\174\255\365\134\327\371\315\241\241\003\000\046\335\324\056\220\133\167\255\303\156\117\055\074\313\244\117\177\004\362\336\104\364\055\204\303\164\240\341\111\023\157\045\260\030' | qr -a ur -t ur:bytes -r
+printf '\241\001\120\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002\001\002\002' | qr -a ur -t ur:crypto-seed -r
+head -c 200 /dev/zero | qr -a ur -t ur:crypto-output -v 5 -r -n 6 | cut -d / -f 1-2 | uniq -c | awk '{ print $1, $2 }' | sed -n '1p;6p'
+qr -a bbqr -t ur:crypto-seed -r hi; echo $?
+qr -a ur -t ur: -r hi 2> /dev/null; echo $?
+qr -a ur -t ur:1bad -r hi 2> /dev/null; echo $?
+qr -a ur -t ur:bad_type -r hi 2> /dev/null; echo $?
+EOF
+
+check 'encodes UTF-8 ECI 26 header (-U) in QR bit stream' 0 '23
+23
+27
+23
+' <<'EOF'
+qr -p -l -U aaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l -U aaaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l -U aaaaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l aaaaaaaaaaaaaaaaa | wc -l | tr -d ' '
+qr -p -l -U Hello > eci.txt
+python3 - <<'PY'
+lines = [l.rstrip("\r\n") for l in open("eci.txt", encoding="utf-8")]
+# Strip 1-module border (top/bottom row, 2 chars left/right per module)
+grid = []
+for row in lines[1:-1]:
+    mods = [0 if row[i:i+2] == "██" else 1 for i in range(2, len(row) - 2, 2)]
+    grid.append(mods)
+n = len(grid)
+assert n == 21
+# Read format bits (8,0..5), (8,7), (8,8), (7,8), (5..0,8)
+fcoords = [(8,i) for i in range(6)] + [(8,7),(8,8),(7,8)] + [(5-i,8) for i in range(6)]
+fmt = 0
+for idx, (x, y) in enumerate(fcoords):
+    fmt |= grid[y][x] << idx
+fmt ^= 0x5412
+mask = (fmt >> 10) & 7
+def is_func(x, y):
+    if x == 6 or y == 6: return True
+    if x < 9 and y < 9: return True
+    if x >= n - 8 and y < 9: return True
+    if x < 9 and y >= n - 8: return True
+    return False
+def mflip(x, y):
+    return [
+        (x + y) % 2 == 0, y % 2 == 0, x % 3 == 0, (x + y) % 3 == 0,
+        (x // 3 + y // 2) % 2 == 0, (x * y) % 2 + (x * y) % 3 == 0,
+        ((x * y) % 2 + (x * y) % 3) % 2 == 0,
+        ((x + y) % 2 + (x * y) % 3) % 2 == 0,
+    ][mask]
+bits = []
+right = n - 1
+while right >= 1:
+    if right == 6: right = 5
+    upward = ((right + 1) & 2) == 0
+    for vert in range(n):
+        y = n - 1 - vert if upward else vert
+        for j in range(2):
+            x = right - j
+            if not is_func(x, y):
+                bits.append(grid[y][x] ^ (1 if mflip(x, y) else 0))
+    right -= 2
+bitstr = "".join(str(b) for b in bits)
+# ECI mode (0111) + ECI 26 (00011010) + 8-bit mode (0100) + len 5 (00000101) + "Hello"
+assert bitstr[:4] == "0111", bitstr[:24]
+assert int(bitstr[4:12], 2) == 26
+assert bitstr[12:16] == "0100"
+assert int(bitstr[16:24], 2) == 5
+payload = bytes(int(bitstr[24 + 8*k : 32 + 8*k], 2) for k in range(5))
+assert payload == b"Hello", payload
+PY
+EOF
+
+check 'scans UTF-8 ECI 26 QR codes without adding a BOM' <<'EOF'
+qr -p -l -b 4 -U Hello | scan 0 -Sbinary > decoded
+printf 'Hello' | cmp - decoded
+qr -p -l -b 4 -U "$INPUT" | scan 0 --raw | tr -d '\r' > decoded_utf8
+printf '%s\n' "$INPUT" | cmp - decoded_utf8
+EOF
+
+check 'supports GNU-style long options and =value syntax' 0 'B$HU010068656C6C6F
+B$HU010068656C6C6F
+1
+1
+1
+' 'Error: unknown option '\''--bogus'\''
+Error: option '\''--border'\'' requires an argument
+Error: option '\''--plain'\'' does not take an argument
+' <<'EOF'
+test "$(qr --help)" = "$(qr -h)"
+test "$(qr --version)" = "$(qr -V)"
+test "$(qr --plain --large --compact --invert --border=4 --qr-version=3 --ec-level h --utf8-eci foo)" = "$(qr -plci -b 4 -v 3 -e h -U foo)"
+test "$(qr foo --plain --utf8-bom --mode=8)" = "$(qr -p -u -m 8 foo)"
+printf 'hello' | qr --animate=bbqr-hex --type=text --frames=2 --fps 10 --raw
+qr --bogus foo; echo $?
+qr --border; echo $?
+qr --plain=1 foo; echo $?
 EOF
 
 finish

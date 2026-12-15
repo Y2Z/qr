@@ -33,6 +33,14 @@ jobs:
     - name: Test
       run: make test < /dev/null
 
+    - name: Test (ASan + UBSan)
+      run: |
+        make clean
+        make CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" LDFLAGS="-fsanitize=address,undefined"
+        make test < /dev/null
+        make clean
+        make
+
     - name: Install
       run: sudo make PREFIX=/usr/local install
 
