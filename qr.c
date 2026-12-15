@@ -1032,6 +1032,12 @@ static void qrcode_free(QRcode *code)
     }
 }
 
+typedef enum {
+    OUTPUT_TEXT,
+    OUTPUT_SVG,
+    OUTPUT_PNG,
+} OutputFormat;
+
 typedef struct {
     QRencodeMode encode_mode;
     int   version;
@@ -1043,6 +1049,7 @@ typedef struct {
     bool  plain;
     bool  unicode;
     bool  eci;         /* Prefix with ECI 000026 (UTF-8) header */
+    OutputFormat output;
     int   format;      /* Format (animated QR codes) */
     int   data_type;   /* DataType (animated QR codes) */
     char  ur_type[64]; /* Custom UR type (empty = default BYTES / CRYPTO-PSBT) */
@@ -1066,9 +1073,10 @@ const char *help_msg =
     "  -e, --ec-level    QR EC level   [lmqh] or [1-4]" EOL
     "  -l, --large       use two characters per block" EOL
     "  -c, --compact     compact mode" EOL
-    "  -b, --border      border width  [1-4] (the default is 1)" EOL
+    "  -b, --border      border width  [1-4] (the default is 1, or 4 for svg/png)" EOL
     "  -i, --invert      invert colors" EOL
     "  -p, --plain       force colorless output" EOL
+    "  -o, --output      output format [text|svg|png] (the default is text)" EOL
     "  -u, --utf8-bom    add a UTF-8 BOM to the encoded data" EOL
     "  -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)" EOL
     "  -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]" EOL
@@ -1662,8 +1670,10 @@ static void zlib_free(voidpf opaque, voidpf ptr)
     free(ptr);
 }
 
-/* Raw DEFLATE with a 1 KiB window, as required by BBQr */
-bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
+/* Compress bytes with zlib using wiping allocators */
+static bool deflate_stream(Buffer *out, const unsigned char *data,
+                           const size_t size, const int window_bits,
+                           const int level)
 {
     z_stream z;
     unsigned char chunk[4096];
@@ -1675,7 +1685,7 @@ bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
     memset(&z, 0, sizeof(z));
     z.zalloc = zlib_alloc;
     z.zfree = zlib_free;
-    if (deflateInit2(&z, Z_BEST_COMPRESSION, Z_DEFLATED, -10, 8,
+    if (deflateInit2(&z, level, Z_DEFLATED, window_bits, 8,
                      Z_DEFAULT_STRATEGY) != Z_OK) {
         return false;
     }
@@ -1701,6 +1711,19 @@ done:
     deflateEnd(&z);
     wipe(chunk, sizeof(chunk));
     return ok;
+}
+
+/* Raw DEFLATE with a 1 KiB window, as required by BBQr */
+bool deflate_raw(Buffer *out, const unsigned char *data, const size_t size)
+{
+    return deflate_stream(out, data, size, -10, Z_BEST_COMPRESSION);
+}
+
+/* Standard zlib stream (RFC 1950), used by PNG/APNG IDAT/fdAT chunks */
+static bool deflate_zlib(Buffer *out, const unsigned char *data,
+                         const size_t size)
+{
+    return deflate_stream(out, data, size, 15, Z_DEFAULT_COMPRESSION);
 }
 
 /*****************************************************************************/
@@ -2886,6 +2909,7 @@ static const OptionSpec option_specs[] = {
     { 'b', "border",     true  },
     { 'i', "invert",     false },
     { 'p', "plain",      false },
+    { 'o', "output",     true  },
     { 'u', "utf8-bom",   false },
     { 'U', "utf8-eci",   false },
     { 'a', "animate",    true  },
@@ -3322,6 +3346,313 @@ static const Buffer *get_frame(const Animation *anim, const size_t index,
     return anim->more(anim->ctx, index, extra) ? extra : NULL;
 }
 
+/*****************************************************************************/
+/* SVG and PNG/APNG image export                                             */
+/*****************************************************************************/
+
+static int get_output_format(const char *name)
+{
+    if (strcmp(name, "text") == 0) return OUTPUT_TEXT;
+    if (strcmp(name, "svg") == 0)  return OUTPUT_SVG;
+    if (strcmp(name, "png") == 0)  return OUTPUT_PNG;
+    return -1;
+}
+
+static int image_scale(const Options *options)
+{
+    return options->large ? (options->compact ? 8 : 16)
+                          : (options->compact ? 4 : 8);
+}
+
+static bool svg_append_path(Buffer *out, const QRcode *code, const int border)
+{
+    const int w = code->width;
+    char cmd[48];
+    int y, x;
+
+    for (y = 0; y < w; y++) {
+        for (x = 0; x < w; ) {
+            int run = 0;
+            if (!(code->data[y * w + x] & 1)) {
+                x++;
+                continue;
+            }
+            while (x + run < w && (code->data[y * w + x + run] & 1)) {
+                run++;
+            }
+            snprintf(cmd, sizeof(cmd), "M%d %dh%dv1h-%dz",
+                     x + border, y + border, run, run);
+            if (!buffer_puts(out, cmd)) {
+                wipe(cmd, sizeof(cmd));
+                return false;
+            }
+            x += run;
+        }
+    }
+    wipe(cmd, sizeof(cmd));
+    return true;
+}
+
+static bool svg_write_header(Buffer *out, const int size, const int scale,
+                             const bool invert, const size_t total,
+                             const int fps)
+{
+    const int px = size * scale;
+    char buf[256];
+
+    snprintf(buf, sizeof(buf),
+             "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+             "viewBox=\"0 0 %d %d\" width=\"%d\" height=\"%d\" "
+             "shape-rendering=\"crispEdges\">\n",
+             size, size, px, px);
+    if (!buffer_puts(out, buf)) {
+        return false;
+    }
+    if (total > 1) {
+        snprintf(buf, sizeof(buf),
+                 "<style>.f,.f0{animation:q %.6fs steps(1,end) infinite}"
+                 ".f{visibility:hidden}"
+                 "@keyframes q{0%%{visibility:visible}%.6f%%{visibility:hidden}}"
+                 "</style>\n",
+                 (double)total / (double)fps, 100.0 / (double)total);
+        if (!buffer_puts(out, buf)) {
+            return false;
+        }
+    }
+    snprintf(buf, sizeof(buf),
+             "<rect width=\"100%%\" height=\"100%%\" fill=\"%s\"/>\n"
+             "<g fill=\"%s\">\n",
+             invert ? "#000" : "#fff", invert ? "#fff" : "#000");
+    return buffer_puts(out, buf);
+}
+
+static bool svg_write_frame(Buffer *out, const QRcode *code, const int border,
+                            const size_t index, const size_t total,
+                            const int fps)
+{
+    char head[80];
+
+    if (total == 1) {
+        strcpy(head, "<path d=\"");
+    } else if (index == 0) {
+        strcpy(head, "<path class=\"f0\" d=\"");
+    } else {
+        snprintf(head, sizeof(head),
+                 "<path class=\"f\" style=\"animation-delay:%.6fs\" d=\"",
+                 (double)index / (double)fps);
+    }
+    return buffer_puts(out, head) && svg_append_path(out, code, border) &&
+           buffer_puts(out, "\"/>\n");
+}
+
+static void put_be32(unsigned char *p, const uint32_t v)
+{
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static void put_be16(unsigned char *p, const uint16_t v)
+{
+    p[0] = (unsigned char)(v >> 8);
+    p[1] = (unsigned char)v;
+}
+
+static bool png_chunk(Buffer *out, const char type[4],
+                      const unsigned char *prefix, const size_t prefix_len,
+                      const unsigned char *data, const size_t data_len)
+{
+    unsigned char hdr[8], crc_buf[4];
+    uLong crc;
+
+    if (prefix_len > 0xffffffffUL - data_len) {
+        return false;
+    }
+    put_be32(hdr, (uint32_t)(prefix_len + data_len));
+    memcpy(hdr + 4, type, 4);
+    crc = crc32(0, hdr + 4, 4);
+    if (prefix_len > 0) {
+        crc = crc32(crc, prefix, (uInt)prefix_len);
+    }
+    if (data_len > 0) {
+        crc = crc32(crc, data, (uInt)data_len);
+    }
+    put_be32(crc_buf, (uint32_t)crc);
+    return buffer_append(out, hdr, 8) &&
+           (prefix_len == 0 || buffer_append(out, prefix, prefix_len)) &&
+           (data_len == 0 || buffer_append(out, data, data_len)) &&
+           buffer_append(out, crc_buf, 4);
+}
+
+static bool png_write_header(Buffer *out, const int px, const size_t total)
+{
+    static const unsigned char sig[8] = {
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    };
+    unsigned char ihdr[13] = { 0 };
+    unsigned char actl[8];
+
+    put_be32(ihdr, (uint32_t)px);
+    put_be32(ihdr + 4, (uint32_t)px);
+    ihdr[8] = 1;  /* 1-bit grayscale (0 = black, 1 = white) */
+    if (!buffer_append(out, sig, sizeof(sig)) ||
+        !png_chunk(out, "IHDR", NULL, 0, ihdr, sizeof(ihdr))) {
+        return false;
+    }
+    if (total > 1) {
+        put_be32(actl, (uint32_t)total);
+        put_be32(actl + 4, 0);  /* Loop infinitely */
+        return png_chunk(out, "acTL", NULL, 0, actl, sizeof(actl));
+    }
+    return true;
+}
+
+static bool png_write_frame(Buffer *out, const QRcode *code, const int border,
+                            const bool invert, const int scale,
+                            const size_t index, const size_t total,
+                            const int fps, uint32_t *seq)
+{
+    const int size = code->width + border * 2;
+    const int px = size * scale;
+    const size_t stride = 1 + (size_t)((px + 7) / 8);
+    unsigned char *raw = calloc((size_t)px * stride, 1);
+    Buffer zdata = { NULL, 0, 0 };
+    bool ok = false;
+    int my, mx, sx, sy;
+
+    if (raw == NULL) {
+        return false;
+    }
+    for (my = 0; my < size; my++) {
+        unsigned char *row = raw + (size_t)my * (size_t)scale * stride;
+        for (mx = 0; mx < size; mx++) {
+            if (is_filled(code, border, invert, mx, my)) {
+                for (sx = 0; sx < scale; sx++) {
+                    const int x = mx * scale + sx;
+                    row[1 + (x >> 3)] |= (unsigned char)(0x80 >> (x & 7));
+                }
+            }
+        }
+        for (sy = 1; sy < scale; sy++) {
+            memcpy(row + (size_t)sy * stride, row, stride);
+        }
+    }
+    if (!deflate_zlib(&zdata, raw, (size_t)px * stride)) {
+        goto done;
+    }
+    if (total > 1) {
+        unsigned char fctl[26] = { 0 };
+        put_be32(fctl, (*seq)++);
+        put_be32(fctl + 4, (uint32_t)px);
+        put_be32(fctl + 8, (uint32_t)px);
+        put_be16(fctl + 20, 1);
+        put_be16(fctl + 22, (uint16_t)fps);
+        if (!png_chunk(out, "fcTL", NULL, 0, fctl, sizeof(fctl))) {
+            goto done;
+        }
+    }
+    if (index == 0) {
+        ok = png_chunk(out, "IDAT", NULL, 0, zdata.data, zdata.size);
+    } else {
+        unsigned char seq_buf[4];
+        put_be32(seq_buf, (*seq)++);
+        ok = png_chunk(out, "fdAT", seq_buf, 4, zdata.data, zdata.size);
+    }
+
+done:
+    free(zdata.data);
+    free(raw);
+    return ok;
+}
+
+static bool write_image_single(const QRcode *code, const Options *options)
+{
+    const int scale = image_scale(options);
+    const int size = code->width + options->border * 2;
+    Buffer out = { NULL, 0, 0 };
+    uint32_t seq = 0;
+    bool ok;
+
+    if (options->output == OUTPUT_SVG) {
+        ok = svg_write_header(&out, size, scale, options->invert, 1, 1) &&
+             svg_write_frame(&out, code, options->border, 0, 1, 1) &&
+             buffer_puts(&out, "</g>\n</svg>\n") && buffer_flush(&out);
+    } else {
+        ok = png_write_header(&out, size * scale, 1) &&
+             png_write_frame(&out, code, options->border, options->invert,
+                             scale, 0, 1, 1, &seq) &&
+             png_chunk(&out, "IEND", NULL, 0, NULL, 0) && buffer_flush(&out);
+    }
+    free(out.data);
+    return ok;
+}
+
+static int write_image_anim(const Animation *anim, const Options *options,
+                            const size_t count)
+{
+    const size_t total = count > 0 ? count : anim->count;
+    const int scale = image_scale(options);
+    Buffer extra = { NULL, 0, 0 };
+    Buffer out = { NULL, 0, 0 };
+    uint32_t seq = 0;
+    int width = 0;
+    size_t i;
+    bool ok = true;
+
+    for (i = 0; i < total && !interrupted && ok; i++) {
+        const Buffer *frame = get_frame(anim, i, &extra);
+        QRcode *code;
+
+        if (frame == NULL) {
+            print_error("out of memory");
+            ok = false;
+            break;
+        }
+        code = encode_as((const char *)frame->data, frame->size,
+                         anim->version, options->ec_level, anim->mode);
+        if (code == NULL ||
+            (anim->version != 0 && code->version != anim->version) ||
+            (i > 0 && code->width != width)) {
+            print_error("failed to generate QR code");
+            qrcode_free(code);
+            ok = false;
+            break;
+        }
+        if (i == 0) {
+            const int size = code->width + options->border * 2;
+            width = code->width;
+            ok = options->output == OUTPUT_SVG
+                 ? svg_write_header(&out, size, scale, options->invert,
+                                    total, options->fps)
+                 : png_write_header(&out, size * scale, total);
+        }
+        if (ok) {
+            ok = options->output == OUTPUT_SVG
+                 ? svg_write_frame(&out, code, options->border, i, total,
+                                   options->fps)
+                 : png_write_frame(&out, code, options->border,
+                                   options->invert, scale, i, total,
+                                   options->fps, &seq);
+        }
+        qrcode_free(code);
+        ok = ok && buffer_flush(&out);
+    }
+    if (ok && !interrupted) {
+        ok = (options->output == OUTPUT_SVG
+              ? buffer_puts(&out, "</g>\n</svg>\n")
+              : png_chunk(&out, "IEND", NULL, 0, NULL, 0)) &&
+             buffer_flush(&out);
+    }
+    free(extra.data);
+    free(out.data);
+
+    if (!ok || ferror(stdout)) {
+        return 1;
+    }
+    return interrupted ? 128 + (int)caught_signal : 0;
+}
+
 /*
  * Show the frames in a loop until interrupted when writing to a terminal;
  * otherwise print each frame once (as a QR code, or as text with -r).
@@ -3508,6 +3839,7 @@ int main(int argc, char *argv[])
         .plain = false,
         .unicode = false,
         .eci = false,
+        .output = OUTPUT_TEXT,
         .format = FORMAT_NONE,
         .data_type = TYPE_AUTO,
         .fps = ANIM_FPS,
@@ -3515,6 +3847,8 @@ int main(int argc, char *argv[])
         .raw = false
     };
     bool mode_set = false;
+    bool border_set = false;
+    bool plain_set = false;
     bool type_set = false;
     bool fps_set = false;
     bool version_set = false;
@@ -3579,6 +3913,7 @@ int main(int argc, char *argv[])
                 if (!parse_int(optval, 1, 4, &options.border)) {
                     goto invalid_options;
                 }
+                border_set = true;
                 break;
 
             case 'i':
@@ -3587,6 +3922,14 @@ int main(int argc, char *argv[])
 
             case 'p':
                 options.plain = true;
+                plain_set = true;
+                break;
+
+            case 'o':
+                if ((c = get_output_format(optval)) < 0) {
+                    goto invalid_options;
+                }
+                options.output = (OutputFormat)c;
                 break;
 
             case 'u':
@@ -3671,6 +4014,28 @@ int main(int argc, char *argv[])
         goto exit;
     }
 
+    if (options.output != OUTPUT_TEXT) {
+        const char *fmt = options.output == OUTPUT_SVG ? "svg" : "png";
+        if (plain_set || options.raw) {
+            char message[48];
+
+            snprintf(message, sizeof(message), "%s can't be used with -o %s",
+                     plain_set ? "-p" : "-r", fmt);
+            print_error(message);
+            ret = 1;
+            goto exit;
+        }
+        if (options.output == OUTPUT_PNG && terminal) {
+            print_error("refusing to write binary PNG to a terminal; "
+                        "redirect stdout");
+            ret = 1;
+            goto exit;
+        }
+        if (!border_set) {
+            options.border = 4;
+        }
+    }
+
     /* Read input from STDIN only if no STRING was given */
     if (str == NULL && !isatty(STDIN_FILENO)) {
         if ((str = input_buf = read_stream(stdin, &str_size)) == NULL) {
@@ -3740,7 +4105,9 @@ int main(int argc, char *argv[])
             if (anim.count == 1 && !version_set) {
                 anim.version = 0;
             }
-            ret = play(&anim, &options, (size_t)options.frames, terminal);
+            ret = options.output != OUTPUT_TEXT
+                  ? write_image_anim(&anim, &options, (size_t)options.frames)
+                  : play(&anim, &options, (size_t)options.frames, terminal);
         } else {
             ret = 1;
         }
@@ -3780,20 +4147,27 @@ int main(int argc, char *argv[])
         goto exit;
     }
 
-    /* Output QR code as text */
-    Buffer out = { NULL, 0, 0 };
-    if (render_qr(&out, qr, options.border, options.invert, !options.plain,
-                  options.large ? (options.compact ? 2 : 4)
-                                : (options.compact ? 1 : 2),
-                  options.large ? 2 : 1) < 0) {
-        print_error("out of memory");
-        ret = 1;
-    } else if (!buffer_flush(&out)) {
-        print_error("unable to write output");
-        ret = 1;
+    /* Output QR code */
+    if (options.output != OUTPUT_TEXT) {
+        if (!write_image_single(qr, &options)) {
+            print_error("unable to write output");
+            ret = 1;
+        }
+    } else {
+        Buffer out = { NULL, 0, 0 };
+        if (render_qr(&out, qr, options.border, options.invert, !options.plain,
+                      options.large ? (options.compact ? 2 : 4)
+                                    : (options.compact ? 1 : 2),
+                      options.large ? 2 : 1) < 0) {
+            print_error("out of memory");
+            ret = 1;
+        } else if (!buffer_flush(&out)) {
+            print_error("unable to write output");
+            ret = 1;
+        }
+        free(out.data);
     }
 
-    free(out.data);
     qrcode_free(qr);
 
 exit:
