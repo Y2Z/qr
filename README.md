@@ -27,9 +27,10 @@ or
     -e, --ec-level    QR EC level   [lmqh] or [1-4]
     -l, --large       use two characters per block
     -c, --compact     compact mode
-    -b, --border      border width  [1-4] (the default is 1)
+    -b, --border      border width  [1-4] (the default is 1, or 4 for svg/png)
     -i, --invert      invert colors
     -p, --plain       force colorless output
+    -o, --output      output format [text|svg|png] (the default is text)
     -u, --utf8-bom    add a UTF-8 BOM to the encoded data
     -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)
     -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
@@ -43,6 +44,28 @@ or
 Setting the [`NO_COLOR`](https://no-color.org/) environment variable to any
 non-empty value has the same effect as `-p`.  If a scanner has trouble locking
 onto a code, try `-b 4` for the full ISO/IEC 18004 four-module quiet zone.
+
+#### SVG and PNG / APNG output
+
+Pass `-o svg` or `-o png` to write vector SVG or 1-bit PNG images to stdout
+(defaulting to a 4-module quiet zone unless `-b` is set):
+
+    $ qr -o svg "Hello" > hello.svg
+    $ qr -o png "Hello" > hello.png
+
+When combined with `-a`, multi-frame outputs automatically become an animated
+SVG (using pure CSS `@keyframes` with crisp step transitions, no JavaScript) or
+an [APNG](https://wiki.mozilla.org/APNG_Specification) (Animated PNG):
+
+    $ qr -a bbqr -o svg < transaction.psbt > tx.svg
+    $ qr -a bbqr -o png -f 6 < transaction.psbt > tx.png
+    $ qr -a ur -n 24 -o png < transaction.psbt > tx.png
+
+`-c` and `-l` scale the module size (`4`, `8`, or `16` pixels per module),
+`-i` inverts foreground/background colors, `-f` sets the animation frame rate,
+and `-n` controls how many frames are written into the file (handy for fountain
+codes).  Binary PNG output refuses to write directly to an interactive terminal
+unless stdout is redirected.
 
 
 ## Animated QR Codes

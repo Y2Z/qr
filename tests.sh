@@ -249,9 +249,10 @@ Options:
   -e, --ec-level    QR EC level   [lmqh] or [1-4]
   -l, --large       use two characters per block
   -c, --compact     compact mode
-  -b, --border      border width  [1-4] (the default is 1)
+  -b, --border      border width  [1-4] (the default is 1, or 4 for svg/png)
   -i, --invert      invert colors
   -p, --plain       force colorless output
+  -o, --output      output format [text|svg|png] (the default is text)
   -u, --utf8-bom    add a UTF-8 BOM to the encoded data
   -U, --utf8-eci    signal UTF-8 via ECI 26 (without a BOM)
   -a, --animate     animate data  [bbqr|bbqr-hex|bbqr-base32|bbqr-zlib|ur|numbered|txqr]
@@ -944,6 +945,210 @@ printf 'hello' | qr --animate=bbqr-hex --type=text --frames=2 --fps 10 --raw
 qr --bogus foo; echo $?
 qr --border; echo $?
 qr --plain=1 foo; echo $?
+EOF
+
+check 'exports static and animated SVG (-o svg)' <<'EOF'
+qr -o svg Hello > static.svg
+qr -o svg -i -b 2 -c Hello > inv.svg
+qr -p -l -b 4 Hello > ref.txt
+printf 'hello world, animated svg test!' | qr -a bbqr-hex -v 1 -f 6 -o svg > anim.svg
+python3 - <<'PY'
+import re, xml.etree.ElementTree as ET
+
+NS = "{http://www.w3.org/2000/svg}"
+
+# Static SVG structure and exact module-for-module match against text reference
+root = ET.parse("static.svg").getroot()
+assert root.attrib["viewBox"] == "0 0 29 29"
+assert root.attrib["width"] == "232" and root.attrib["height"] == "232"
+assert root.find(f"{NS}style") is None
+rect = root.find(f"{NS}rect")
+assert rect.attrib["fill"] == "#fff"
+g = root.find(f"{NS}g")
+assert g.attrib["fill"] == "#000"
+paths = g.findall(f"{NS}path")
+assert len(paths) == 1
+
+grid = [[0] * 29 for _ in range(29)]
+for m in re.finditer(r"M(\d+) (\d+)h(\d+)v1h-(\d+)z", paths[0].attrib["d"]):
+    x, y, run, run2 = map(int, m.groups())
+    assert run == run2
+    for dx in range(run):
+        grid[y][x + dx] = 1
+
+ref_lines = [l.rstrip("\r\n") for l in open("ref.txt", encoding="utf-8")]
+assert len(ref_lines) == 29
+for y, line in enumerate(ref_lines):
+    row = [0 if line[i:i+2] == "██" else 1 for i in range(0, len(line), 2)]
+    assert row == grid[y], f"mismatch on row {y}"
+
+# Inverted + custom border + compact scale
+inv = ET.parse("inv.svg").getroot()
+assert inv.attrib["viewBox"] == "0 0 25 25"
+assert inv.attrib["width"] == "100" and inv.attrib["height"] == "100"
+assert inv.find(f"{NS}rect").attrib["fill"] == "#000"
+assert inv.find(f"{NS}g").attrib["fill"] == "#fff"
+
+# Animated SVG structure
+anim = ET.parse("anim.svg").getroot()
+style = anim.find(f"{NS}style")
+assert style is not None and "steps(1,end)" in style.text and "@keyframes q" in style.text
+apaths = anim.find(f"{NS}g").findall(f"{NS}path")
+assert len(apaths) >= 2
+assert apaths[0].attrib["class"] == "f0"
+for p in apaths[1:]:
+    assert p.attrib["class"] == "f" and "animation-delay:" in p.attrib["style"]
+PY
+EOF
+
+check 'exports static PNG and animated APNG (-o png)' <<'EOF'
+qr -o png Hello > static.png
+qr -o png -c Hello > compact.png
+qr -o png -l Hello > large.png
+qr -o png -i Hello > inv.png
+qr -p -l -b 4 Hello > ref.txt
+printf 'hello world, animated apng test!' | qr -a bbqr-hex -v 1 -f 6 -o png > anim.png
+printf 'hello world, animated apng test!' | qr -a bbqr-hex -v 1 -r > frames.txt
+head -c 200 /dev/zero | qr -a ur -v 5 -n 5 -o png > ur.png
+python3 - <<'PY'
+import struct, zlib
+
+def parse_png(path):
+    raw = open(path, "rb").read()
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    pos = 8
+    chunks = []
+    while pos < len(raw):
+        length = struct.unpack(">I", raw[pos:pos+4])[0]
+        ctype = raw[pos+4:pos+8]
+        data = raw[pos+8:pos+8+length]
+        crc = struct.unpack(">I", raw[pos+8+length:pos+12+length])[0]
+        assert (zlib.crc32(ctype + data) & 0xffffffff) == crc, f"bad CRC for {ctype}"
+        chunks.append((ctype, data))
+        pos += 12 + length
+    assert pos == len(raw) and chunks[-1] == (b"IEND", b"")
+    return chunks
+
+def decode_1bit(zdata, px):
+    buf = zlib.decompress(zdata)
+    row_bytes = (px + 7) // 8
+    stride = 1 + row_bytes
+    assert len(buf) == px * stride
+    rows = []
+    for y in range(px):
+        assert buf[y * stride] == 0
+        row = [(buf[y * stride + 1 + (x >> 3)] >> (7 - (x & 7))) & 1 for x in range(px)]
+        rows.append(row)
+    return rows
+
+# Static PNG: 29 modules * 8 px = 232x232, pixel-for-pixel match with text ref
+ch = parse_png("static.png")
+assert [c[0] for c in ch] == [b"IHDR", b"IDAT", b"IEND"]
+w, h, depth, ctype, comp, filt, inter = struct.unpack(">IIBBBBB", ch[0][1])
+assert (w, h, depth, ctype, comp, filt, inter) == (232, 232, 1, 0, 0, 0, 0)
+pixels = decode_1bit(ch[1][1], 232)
+ref_lines = [l.rstrip("\r\n") for l in open("ref.txt", encoding="utf-8")]
+for my, line in enumerate(ref_lines):
+    for mx in range(29):
+        expected = 1 if line[mx*2:mx*2+2] == "██" else 0
+        for dy in range(8):
+            for dx in range(8):
+                assert pixels[my * 8 + dy][mx * 8 + dx] == expected
+
+# Scale checks (-c = 4px, -l = 16px) and invert check
+assert struct.unpack(">II", parse_png("compact.png")[0][1][:8]) == (116, 116)
+assert struct.unpack(">II", parse_png("large.png")[0][1][:8]) == (464, 464)
+inv_pixels = decode_1bit(parse_png("inv.png")[1][1], 232)
+assert inv_pixels[0][0] == 0 and pixels[0][0] == 1
+for y in range(232):
+    for x in range(232):
+        assert inv_pixels[y][x] == 1 - pixels[y][x]
+
+# Animated APNG: valid acTL, fcTL sequence numbers, fps, IDAT + fdAT chunks
+frames = [l.rstrip("\r\n") for l in open("frames.txt", encoding="utf-8")]
+nframes = len(frames)
+assert nframes >= 2
+ach = parse_png("anim.png")
+aw, ah = struct.unpack(">II", ach[0][1][:8])
+assert aw == ah == 29 * 8
+assert ach[1][0] == b"acTL"
+num_frames, num_plays = struct.unpack(">II", ach[1][1])
+assert (num_frames, num_plays) == (nframes, 0)
+
+seq = 0
+idx = 2
+for f in range(nframes):
+    ctype, data = ach[idx]; idx += 1
+    assert ctype == b"fcTL"
+    fseq, fw, fh, fx, fy, dnum, dden, disp, blend = struct.unpack(">IIIIIHHBB", data)
+    assert (fseq, fw, fh, fx, fy, dnum, dden, disp, blend) == (seq, aw, ah, 0, 0, 1, 6, 0, 0)
+    seq += 1
+    ctype, data = ach[idx]; idx += 1
+    if f == 0:
+        assert ctype == b"IDAT"
+        zdata = data
+    else:
+        assert ctype == b"fdAT"
+        dseq = struct.unpack(">I", data[:4])[0]
+        assert dseq == seq
+        seq += 1
+        zdata = data[4:]
+    fpix = decode_1bit(zdata, aw)
+    assert fpix[0][0] == 1  # white quiet zone
+
+# Fountain UR APNG with explicit -n 5
+uch = parse_png("ur.png")
+assert struct.unpack(">II", uch[1][1]) == (5, 0)
+PY
+EOF
+
+check 'rejects invalid -o combinations and binary PNG on a TTY' 0 '1
+1
+1
+1
+1
+' 'Error: -p can'"'"'t be used with -o svg
+Error: -p can'"'"'t be used with -o png
+Error: -r can'"'"'t be used with -o svg
+Error: -r can'"'"'t be used with -o png
+' <<'EOF'
+qr -o bogus Hello 2> /dev/null; echo $?
+qr -p -o svg Hello; echo $?
+qr -p -o png Hello; echo $?
+qr -a bbqr -r -o svg Hello; echo $?
+qr -a bbqr -r -o png Hello; echo $?
+NO_COLOR=1 qr -o svg Hello > /dev/null
+python3 - "$QR" <<'PY'
+import os, sys
+try:
+    import pty
+except ImportError:
+    sys.exit(0)
+qr_bin = sys.argv[1]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(qr_bin, [qr_bin, "-o", "png", "Hello"])
+chunks = []
+while True:
+    try:
+        data = os.read(fd, 4096)
+        if not data:
+            break
+        chunks.append(data)
+    except OSError:
+        break
+os.close(fd)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 1
+assert b"refusing to write binary PNG to a terminal" in b"".join(chunks)
+PY
+EOF
+
+check 'scans exported PNG and APNG QR codes with zbarimg' <<'EOF'
+qr -o png "$INPUT" | zbarimg -q --raw png:- | tr -d '\r' > decoded_png
+printf '%s\n' "$INPUT" | cmp - decoded_png
+printf 'hello world, animated apng test!' | qr -a bbqr-hex -v 1 -o png | zbarimg -q --raw png:- | tr -d '\r' | head -n 1 > decoded_apng
+printf 'hello world, animated apng test!' | qr -a bbqr-hex -v 1 -r | head -n 1 | cmp - decoded_apng
 EOF
 
 finish
