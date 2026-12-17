@@ -20,30 +20,57 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: x86_64
             runner: ubuntu-24.04
+            platform: linux/amd64
+            emulated: false
           - arch: arm64
             runner: ubuntu-24.04-arm
+            platform: linux/arm64
+            emulated: false
+          - arch: armv7
+            runner: ubuntu-24.04
+            platform: linux/arm/v7
+            emulated: true
+          - arch: armv6
+            runner: ubuntu-24.04
+            platform: linux/arm/v6
+            emulated: true
+          - arch: riscv64
+            runner: ubuntu-24.04
+            platform: linux/riscv64
+            emulated: true
 
     steps:
     - uses: actions/checkout@v4
 
-    # Alpine (musl) makes fully static binaries that run on any distribution
-    - name: Build static binary
+    # Use Ubuntu's signed qemu-user-static package directly (no third-party actions)
+    - name: Install QEMU user emulation
+      if: matrix.emulated
       run: |
-        docker run --rm -v "$PWD":/src -w /src alpine:3.22 sh -euc '
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends qemu-user-static
+
+    # Alpine (musl) makes fully static binaries that run on any distribution
+    - name: Build and check static binary
+      run: |
+        docker run --rm --platform ${{ matrix.platform }} -v "$PWD":/src -w /src alpine:3.22 sh -euc '
           apk add --no-cache build-base zlib-dev zlib-static
           make LDFLAGS="-static -s"
+          ./qr -V
+          ./qr Success
         '
 
-    - name: Check binary
+    - name: Verify static ELF
       run: |
         file qr
-        ldd qr 2>&1 | grep -q "not a dynamic executable"
-        ./qr -V
-        ./qr Success
+        if readelf -l qr | grep -q INTERP; then
+          echo "qr is dynamically linked" >&2
+          exit 1
+        fi
 
     - name: Package
       run: tar -czf qr-linux-${{ matrix.arch }}.tar.gz qr qr.1 LICENSE
@@ -70,83 +97,114 @@ jobs:
     steps:
     - uses: actions/checkout@v4
 
-    - name: Build binary
+    - name: Build universal binary
       run: |
-        make
+        make clean
+        make CFLAGS="-O3 -arch arm64 -mmacosx-version-min=11.0" LDFLAGS="-arch arm64 -mmacosx-version-min=11.0"
+        mv qr qr-arm64
+        make clean
+        make CFLAGS="-O3 -arch x86_64 -mmacosx-version-min=11.0" LDFLAGS="-arch x86_64 -mmacosx-version-min=11.0"
+        mv qr qr-x86_64
+        lipo -create -output qr qr-arm64 qr-x86_64
+        rm -f qr-arm64 qr-x86_64
         strip qr
 
     - name: Check binary
       run: |
         file qr
+        lipo -info qr | grep -q "arm64"
+        lipo -info qr | grep -q "x86_64"
         otool -L qr
+        if otool -L qr | grep -E "/opt/homebrew|/usr/local"; then
+          echo "qr depends on non-system libraries" >&2
+          exit 1
+        fi
         ./qr -V
         ./qr Success
 
     - name: Package
-      run: tar -czf qr-macos-arm64.tar.gz qr qr.1 LICENSE
+      run: tar -czf qr-macos-universal.tar.gz qr qr.1 LICENSE
 
     - uses: actions/attest-build-provenance@v2
       with:
-        subject-path: qr-macos-arm64.tar.gz
+        subject-path: qr-macos-universal.tar.gz
 
     - uses: actions/upload-artifact@v4
       with:
-        name: qr-macos-arm64
-        path: qr-macos-arm64.tar.gz
+        name: qr-macos-universal
+        path: qr-macos-universal.tar.gz
 
     - name: Upload to release
       if: github.event_name == 'release'
       env:
         GH_TOKEN: ${{ github.token }}
-      run: gh release upload "${{ github.event.release.tag_name }}" qr-macos-arm64.tar.gz --clobber
+      run: gh release upload "${{ github.event.release.tag_name }}" qr-macos-universal.tar.gz --clobber
 
   windows:
 
-    runs-on: windows-latest
+    runs-on: ${{ matrix.runner }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            msystem: UCRT64
+            cc: gcc
+            objdump: objdump
+            packages: make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-zlib
+          - arch: arm64
+            runner: windows-11-arm
+            msystem: CLANGARM64
+            cc: clang
+            objdump: llvm-objdump
+            packages: make mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-llvm-tools mingw-w64-clang-aarch64-zlib
 
     steps:
     - uses: actions/checkout@v4
 
     - uses: msys2/setup-msys2@v2
       with:
-        msystem: UCRT64
+        msystem: ${{ matrix.msystem }}
         update: true
-        install: >-
-          make
-          mingw-w64-ucrt-x86_64-gcc
-          mingw-w64-ucrt-x86_64-zlib
+        install: ${{ matrix.packages }}
 
     - name: Build static binary
       shell: msys2 {0}
       run: |
-        make CC=gcc LDFLAGS="-static -s"
+        make CC=${{ matrix.cc }} LDFLAGS="-static -s"
 
     - name: Check binary
       shell: msys2 {0}
       run: |
-        objdump -p qr.exe | grep "DLL Name"
-        if objdump -p qr.exe | grep -iE "DLL Name: (zlib|libz|libgcc|libwinpthread)"; then
+        ${{ matrix.objdump }} -p qr.exe | grep "DLL Name"
+        if ${{ matrix.objdump }} -p qr.exe | grep -iE "DLL Name: (zlib|libz|libgcc|libwinpthread|libc\+\+|libunwind)"; then
           echo "qr.exe depends on non-system DLLs" >&2
           exit 1
         fi
         ./qr.exe -V
         ./qr.exe Success
 
+    - name: Package
+      shell: pwsh
+      run: Compress-Archive -Path qr.exe, LICENSE -DestinationPath qr-windows-${{ matrix.arch }}.zip -Force
+
     - uses: actions/attest-build-provenance@v2
       with:
-        subject-path: qr.exe
+        subject-path: qr-windows-${{ matrix.arch }}.zip
 
     - uses: actions/upload-artifact@v4
       with:
-        name: qr-windows-x86_64
-        path: qr.exe
+        name: qr-windows-${{ matrix.arch }}
+        path: qr-windows-${{ matrix.arch }}.zip
 
     - name: Upload to release
       if: github.event_name == 'release'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-      run: gh release upload "${{ github.event.release.tag_name }}" qr.exe --clobber
+      run: gh release upload "${{ github.event.release.tag_name }}" qr-windows-${{ matrix.arch }}.zip --clobber
 
   checksums:
 
@@ -162,7 +220,7 @@ jobs:
     - name: Generate SHA-256 checksums
       working-directory: dist
       run: |
-        sha256sum qr-linux-x86_64.tar.gz qr-linux-arm64.tar.gz qr-macos-arm64.tar.gz qr.exe > SHA256SUMS.txt
+        LC_ALL=C sha256sum qr-* > SHA256SUMS.txt
         cat SHA256SUMS.txt
 
     - uses: actions/upload-artifact@v4

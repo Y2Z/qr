@@ -231,10 +231,11 @@ or
 Every [release](https://github.com/Y2Z/qr/releases) comes with standalone
 binaries:
 
- - `qr-linux-x86_64.tar.gz` and `qr-linux-arm64.tar.gz` for Linux, each
+ - `qr-linux-{x86_64,arm64,armv7,armv6,riscv64}.tar.gz` for Linux, each
    containing a statically linked `qr` that runs on any distribution
- - `qr-macos-arm64.tar.gz` for Apple Silicon macOS (links only system libraries)
- - `qr.exe` for Windows (x86_64)
+ - `qr-macos-universal.tar.gz` for macOS (Apple Silicon and Intel; links only
+   system libraries)
+ - `qr-windows-x86_64.zip` and `qr-windows-arm64.zip` for Windows
  - `SHA256SUMS.txt` with SHA-256 checksums for all release artifacts (along
    with GitHub build provenance attestations)
 
